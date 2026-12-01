@@ -1,0 +1,361 @@
+"""Pluggable LLM, structured-output, and read-only workspace probe adapters."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import re
+import time
+from typing import Any, Callable, Protocol
+import urllib.error
+import urllib.request
+
+
+@dataclass
+class TurnResult:
+    """Structured JSON answer plus provider metadata and token usage."""
+
+    data: dict[str, Any]
+    usage: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+class StructuredLLMProvider(Protocol):
+    """Any LLM backend capable of returning a JSON object matching a JSON schema."""
+
+    def structured_turn(
+        self,
+        *,
+        prompt: str,
+        instructions: str,
+        output_schema: dict[str, Any],
+        model: str,
+        effort: str = "high",
+        timeout_sec: int = 240,
+    ) -> TurnResult: ...
+
+
+class WorkspaceProbeProvider(Protocol):
+    """Read-only workspace inspector used by Blind Spec-Probe."""
+
+    def inspect_workspace(
+        self,
+        *,
+        repo_root: Path,
+        instruction: str,
+        system_instructions: str,
+        output_schema: dict[str, Any],
+        model: str,
+        effort: str = "high",
+        timeout_sec: int = 300,
+    ) -> TurnResult: ...
+
+
+def _extract_json_object(text: str) -> dict[str, Any]:
+    raw = text.strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*\n?", "", raw)
+        raw = re.sub(r"\n?```\s*$", "", raw)
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start != -1 and end > start:
+        parsed = json.loads(raw[start : end + 1])
+        if isinstance(parsed, dict):
+            return parsed
+    raise ValueError("LLM response did not contain a valid JSON object")
+
+
+class OpenAICompatibleProvider:
+    """Zero-dependency OpenAI-compatible Chat Completions structured-output provider.
+
+    Works with OpenAI, OpenRouter, DeepSeek, Gemini OpenAI-compat, vLLM, etc.
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        api_base: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+        max_retries: int = 3,
+    ) -> None:
+        self.api_key = api_key or os.environ.get("STOICEVAL_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
+        base = api_base or os.environ.get("STOICEVAL_API_BASE") or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
+        self.api_base = base.rstrip("/")
+        self.extra_headers = dict(extra_headers or {})
+        self.max_retries = max(1, max_retries)
+
+    def _post_chat(self, payload: dict[str, Any], timeout_sec: int) -> dict[str, Any]:
+        if not self.api_key:
+            raise RuntimeError(
+                "Missing API key: set STOICEVAL_API_KEY or OPENAI_API_KEY"
+            )
+        url = f"{self.api_base}/chat/completions"
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+            **self.extra_headers,
+        }
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries):
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                last_exc = exc
+                err_body = exc.read().decode("utf-8", errors="replace")[:500]
+                if exc.code in {400, 401, 403, 404, 422}:
+                    raise RuntimeError(f"LLM HTTP {exc.code}: {err_body}") from exc
+                if attempt + 1 >= self.max_retries:
+                    raise RuntimeError(f"LLM HTTP {exc.code}: {err_body}") from exc
+                time.sleep(min(2.0**attempt, 8.0))
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_exc = exc
+                if attempt + 1 >= self.max_retries:
+                    raise RuntimeError(f"LLM request failed: {exc}") from exc
+                time.sleep(min(2.0**attempt, 8.0))
+        raise RuntimeError(f"LLM request failed: {last_exc}")
+
+    def structured_turn(
+        self,
+        *,
+        prompt: str,
+        instructions: str,
+        output_schema: dict[str, Any],
+        model: str,
+        effort: str = "high",
+        timeout_sec: int = 240,
+    ) -> TurnResult:
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": instructions},
+                {"role": "user", "content": prompt},
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "stoiceval_structured_output",
+                    "strict": True,
+                    "schema": output_schema,
+                },
+            },
+        }
+        try:
+            resp = self._post_chat(payload, timeout_sec)
+        except RuntimeError as exc:
+            # Fallback to json_object mode for providers that do not support json_schema strict mode
+            if "400" in str(exc) or "json_schema" in str(exc).lower():
+                schema_hint = (
+                    instructions
+                    + "\n\nReturn ONLY a valid JSON object strictly conforming to this JSON Schema:\n"
+                    + json.dumps(output_schema, ensure_ascii=False)
+                )
+                payload["messages"][0]["content"] = schema_hint
+                payload["response_format"] = {"type": "json_object"}
+                resp = self._post_chat(payload, timeout_sec)
+            else:
+                raise
+        choices = resp.get("choices") or []
+        if not choices:
+            raise RuntimeError("LLM returned empty choices")
+        content = (choices[0].get("message") or {}).get("content") or ""
+        data = _extract_json_object(content)
+        return TurnResult(
+            data=data,
+            usage=dict(resp.get("usage") or {}),
+            metadata={"provider": "openai-compatible", "model": model, "effort": effort},
+        )
+
+
+def _safe_resolve_under(root: Path, rel_path: str) -> Path:
+    root_resolved = root.resolve()
+    candidate = (root_resolved / rel_path).resolve()
+    if not candidate.is_relative_to(root_resolved):
+        raise ValueError(f"Path escapes workspace root: {rel_path}")
+    return candidate
+
+
+def _list_repo_files(repo_root: Path, limit: int = 250) -> list[str]:
+    files: list[str] = []
+    for path in sorted(repo_root.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(repo_root).as_posix()
+        if any(part.startswith(".") or part == "__pycache__" for part in path.relative_to(repo_root).parts):
+            continue
+        files.append(rel)
+        if len(files) >= limit:
+            break
+    return files
+
+
+def _grep_repo(repo_root: Path, pattern: str, max_hits: int = 40) -> list[str]:
+    rx = re.compile(pattern, re.IGNORECASE)
+    hits: list[str] = []
+    for rel in _list_repo_files(repo_root, limit=1000):
+        fp = repo_root / rel
+        if fp.stat().st_size > 256_000:
+            continue
+        try:
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for idx, line in enumerate(text.splitlines(), start=1):
+            if rx.search(line):
+                hits.append(f"{rel}:{idx}: {line[:200]}")
+                if len(hits) >= max_hits:
+                    return hits
+    return hits
+
+
+class ReadOnlyWorkspaceProbe:
+    """Provider-agnostic read-only workspace inspector for Blind Spec-Probe.
+
+    Performs a bounded two-stage read-only inspection over the unpacked baseline
+    snapshot (no reference.patch, no tests.patch):
+      1. Lists repository layout and asks the LLM which files/patterns to inspect.
+      2. Reads only the requested baseline files (strictly confined to repo_root)
+         and produces the final blind contract verdict.
+    """
+
+    def __init__(self, llm: StructuredLLMProvider, *, max_files: int = 8, max_file_chars: int = 8000) -> None:
+        self.llm = llm
+        self.max_files = max_files
+        self.max_file_chars = max_file_chars
+
+    def inspect_workspace(
+        self,
+        *,
+        repo_root: Path,
+        instruction: str,
+        system_instructions: str,
+        output_schema: dict[str, Any],
+        model: str,
+        effort: str = "high",
+        timeout_sec: int = 300,
+    ) -> TurnResult:
+        file_tree = _list_repo_files(repo_root, limit=300)
+        plan_schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["files_to_read", "grep_patterns"],
+            "properties": {
+                "files_to_read": {"type": "array", "items": {"type": "string"}},
+                "grep_patterns": {"type": "array", "items": {"type": "string"}},
+            },
+        }
+        plan_prompt = json.dumps(
+            {
+                "instruction": instruction,
+                "repository_files": file_tree,
+                "request": "Select up to 8 baseline files to read and up to 3 regex patterns to grep.",
+            },
+            ensure_ascii=False,
+        )
+        plan_turn = self.llm.structured_turn(
+            prompt=plan_prompt,
+            instructions=(
+                "You are planning a read-only inspection of a baseline repository "
+                "for a Blind Spec-Probe. Return JSON with files_to_read and grep_patterns."
+            ),
+            output_schema=plan_schema,
+            model=model,
+            effort=effort,
+            timeout_sec=min(timeout_sec, 120),
+        )
+        files_read: dict[str, str] = {}
+        inspected_actions: list[dict[str, Any]] = []
+        for rel in (plan_turn.data.get("files_to_read") or [])[: self.max_files]:
+            try:
+                target = _safe_resolve_under(repo_root, str(rel))
+                if target.is_file():
+                    files_read[str(rel)] = target.read_text(
+                        encoding="utf-8", errors="replace"
+                    )[: self.max_file_chars]
+                    inspected_actions.append({"action": "read_file", "path": str(rel), "exit_code": 0})
+            except (ValueError, OSError):
+                inspected_actions.append({"action": "read_file", "path": str(rel), "exit_code": 1})
+
+        grep_results: dict[str, list[str]] = {}
+        for pat in (plan_turn.data.get("grep_patterns") or [])[:3]:
+            try:
+                hits = _grep_repo(repo_root, str(pat), max_hits=30)
+                grep_results[str(pat)] = hits
+                inspected_actions.append({"action": "grep", "pattern": str(pat), "hits": len(hits), "exit_code": 0})
+            except re.error:
+                inspected_actions.append({"action": "grep", "pattern": str(pat), "exit_code": 1})
+
+        final_prompt = json.dumps(
+            {
+                "instruction": instruction,
+                "repository_files": file_tree[:120],
+                "inspected_baseline_files": files_read,
+                "grep_hits": grep_results,
+            },
+            ensure_ascii=False,
+        )
+        verdict_turn = self.llm.structured_turn(
+            prompt=final_prompt,
+            instructions=system_instructions,
+            output_schema=output_schema,
+            model=model,
+            effort=effort,
+            timeout_sec=timeout_sec,
+        )
+        return TurnResult(
+            data=verdict_turn.data,
+            usage=verdict_turn.usage,
+            metadata={
+                **verdict_turn.metadata,
+                "probe_runtime": "readonly-workspace-probe",
+                "inspected_actions": inspected_actions,
+            },
+        )
+
+
+class CallableLLMProvider:
+    """Deterministic callback-backed LLM provider for offline tests and demos."""
+
+    def __init__(
+        self,
+        handler: Callable[[str, str, dict[str, Any], str], dict[str, Any]],
+    ) -> None:
+        self.handler = handler
+        self.calls: list[dict[str, Any]] = []
+
+    def structured_turn(
+        self,
+        *,
+        prompt: str,
+        instructions: str,
+        output_schema: dict[str, Any],
+        model: str,
+        effort: str = "high",
+        timeout_sec: int = 240,
+    ) -> TurnResult:
+        self.calls.append(
+            {
+                "prompt": prompt,
+                "instructions": instructions,
+                "schema_required": output_schema.get("required"),
+                "model": model,
+                "effort": effort,
+            }
+        )
+        data = self.handler(prompt, instructions, output_schema, model)
+        return TurnResult(
+            data=data,
+            usage={"prompt_tokens": 0, "completion_tokens": 0},
+            metadata={"provider": "callable", "model": model, "effort": effort},
+        )

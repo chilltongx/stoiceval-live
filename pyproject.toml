@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stoiceval-live"
+version = "0.1.0"
+description = "Self-verifying live GitHub PR benchmark engine with adversarial multi-agent quality gates"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+  { name = "stoic" }
+]
+keywords = [
+  "llm-evaluation",
+  "coding-agent",
+  "benchmark",
+  "swe-bench",
+  "github-pr",
+  "adversarial-verification",
+  "red-teaming",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Testing",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.6",
+]
+
+[project.scripts]
+stoiceval-live = "stoiceval_live.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/chilltongx/stoiceval-live"
+Repository = "https://github.com/chilltongx/stoiceval-live"
+Issues = "https://github.com/chilltongx/stoiceval-live/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

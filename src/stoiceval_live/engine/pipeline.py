@@ -1,0 +1,626 @@
+"""End-to-end Live-PR authoring, adversarial supervision, freeze, and blind eval pipeline."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import json
+from pathlib import Path
+import tempfile
+import time
+from typing import Any, Callable
+
+from stoiceval_live.adapters.llm import (
+    ReadOnlyWorkspaceProbe,
+    StructuredLLMProvider,
+    WorkspaceProbeProvider,
+)
+from stoiceval_live.adapters.solver import SolverAdapter
+from stoiceval_live.author.authoring import AuthorHold, author_task
+from stoiceval_live.config import EngineConfig
+from stoiceval_live.engine.report import render_markdown_report
+from stoiceval_live.memory.pitfall_memory import PitfallMemoryStore
+from stoiceval_live.package.packager import (
+    amend_checks,
+    materialize_recipe,
+    unpack_blind_workspace,
+)
+from stoiceval_live.runtime.verifier import LocalPytestVerifier, VerifierBackend
+from stoiceval_live.select.selector import nominate_from_queue
+from stoiceval_live.supervision.gates import (
+    arbitrate_trials,
+    blind_spec_probe,
+    build_review_inputs,
+    redteam_mutant,
+    review_task,
+    validate_review_decision,
+)
+from stoiceval_live.utils import (
+    UTC,
+    atomic_write_json,
+    atomic_write_text,
+    file_lock,
+    freeze_task,
+    sha256_file,
+    task_fingerprint,
+)
+from stoiceval_live.watch.github import discover_merged_prs, github_rest_get
+from stoiceval_live.watch.queue import (
+    commit_consumer_offset,
+    connect_queue,
+    read_queued_window,
+    record_task_version,
+    scan_repository,
+)
+
+
+class CalibrationFailure(ValueError):
+    """Raised when baseline fails to fail or gold reference fails to pass."""
+
+    def __init__(self, message: str, *, record: str | None = None) -> None:
+        super().__init__(message)
+        self.record = record
+
+
+def _normalize_baseline_verdict(evidence: dict[str, Any], baseline_log: Path) -> None:
+    """Treat missing new-feature imports on baseline as a scored failure when gold passes."""
+    if (
+        evidence["gold"]["verdict"] == "pass"
+        and evidence["baseline"]["verdict"] == "infra_error"
+        and baseline_log.is_file()
+    ):
+        text = baseline_log.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        has_real_fail = any(ln.startswith(("FAILED ", "SUBFAILED")) for ln in lines)
+        has_missing_import = "ImportError:" in text or "ModuleNotFoundError:" in text
+        if has_real_fail or has_missing_import:
+            evidence["baseline"]["verdict"] = "fail"
+            evidence["baseline"]["baseline_normalized_from_infra"] = True
+
+
+class LiveEvalPipeline:
+    """Orchestrates live-PR discovery, authoring, 4-gate adversarial supervision, and blind eval."""
+
+    def __init__(
+        self,
+        *,
+        config: EngineConfig,
+        llm: StructuredLLMProvider,
+        verifier: VerifierBackend | None = None,
+        probe_provider: WorkspaceProbeProvider | None = None,
+        solvers: list[SolverAdapter] | None = None,
+        memory_store: PitfallMemoryStore | None = None,
+    ) -> None:
+        self.config = config
+        self.llm = llm
+        self.verifier: VerifierBackend = verifier or LocalPytestVerifier()
+        self.probe_provider: WorkspaceProbeProvider = probe_provider or ReadOnlyWorkspaceProbe(llm)
+        self.solvers = list(solvers or [])
+        self.memory_store = memory_store
+
+    def pre_calibrate(
+        self, source_dir: Path, work_root: Path, source_key: str
+    ) -> dict[str, Any]:
+        """Zero-token cached upstream calibration (baseline=fail, gold=pass) before authoring."""
+        cache_dir = work_root / "pre-calibration" / source_dir.name / source_key
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        passed_file = cache_dir / "passed.json"
+        failed_file = cache_dir / "failed.json"
+
+        with file_lock(cache_dir / "lock"):
+            if passed_file.is_file():
+                cached = json.loads(passed_file.read_text(encoding="utf-8"))
+                if all(
+                    (cache_dir / f"{k}.log").is_file()
+                    and sha256_file(cache_dir / f"{k}.log") == row.get("log_sha256")
+                    for k, row in cached.items()
+                ):
+                    return cached
+            if failed_file.is_file():
+                old = json.loads(failed_file.read_text(encoding="utf-8"))
+                if old and all(r.get("verdict") in {"fail", "pass"} for r in old.values()):
+                    raise CalibrationFailure(
+                        f"baseline={old['baseline']['summary']}; gold={old['gold']['summary']}",
+                        record=str(failed_file),
+                    )
+
+            evidence = {
+                "baseline": self.verifier.grade(source_dir, None, cache_dir / "baseline.log").to_dict(),
+                "gold": self.verifier.grade(
+                    source_dir, source_dir / "reference.patch", cache_dir / "gold.log"
+                ).to_dict(),
+            }
+            _normalize_baseline_verdict(evidence, cache_dir / "baseline.log")
+            if (
+                evidence["baseline"]["verdict"] != "fail"
+                or evidence["gold"]["verdict"] != "pass"
+            ):
+                atomic_write_json(failed_file, evidence)
+                if any(stage["verdict"] == "infra_error" for stage in evidence.values()):
+                    raise RuntimeError(f"Calibration environment failure; inspect {failed_file}")
+                raise CalibrationFailure(
+                    f"baseline={evidence['baseline']['summary']}; gold={evidence['gold']['summary']}",
+                    record=str(failed_file),
+                )
+            atomic_write_json(passed_file, evidence)
+            return evidence
+
+    def calibrate_task(self, task_dir: Path, version_dir: Path) -> dict[str, Any]:
+        """Run baseline, gold, optional authored mutant, and independent Red-Team verification."""
+        cal_file = version_dir / "calibration.json"
+        fail_file = version_dir / "failed-calibration.json"
+
+        if not cal_file.exists():
+            evidence: dict[str, Any] = {
+                "baseline": self.verifier.grade(task_dir, None, version_dir / "baseline.log").to_dict(),
+                "gold": self.verifier.grade(
+                    task_dir, task_dir / "reference.patch", version_dir / "gold.log"
+                ).to_dict(),
+            }
+            if (task_dir / "mutant.patch").is_file():
+                mut = self.verifier.grade(
+                    task_dir, task_dir / "mutant.patch", version_dir / "mutant.log"
+                ).to_dict()
+                mut_lines = (version_dir / "mutant.log").read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines()
+                if mut["verdict"] == "fail" and not any(
+                    ln.startswith(("FAILED ", "SUBFAILED", "FAIL:")) for ln in mut_lines
+                ):
+                    mut["verdict"] = "infra_error"
+                mut["patch"] = (task_dir / "mutant.patch").read_text(encoding="utf-8")
+                if (task_dir / "author.json").is_file():
+                    mut["counterexample"] = json.loads(
+                        (task_dir / "author.json").read_text(encoding="utf-8")
+                    )["draft"]["counterexample"]
+                evidence["mutant"] = mut
+
+            _normalize_baseline_verdict(evidence, version_dir / "baseline.log")
+            mutant_bad = "mutant" in evidence and evidence["mutant"]["verdict"] != "fail"
+            if mutant_bad and not self.config.strict_mutant:
+                evidence["mutant"]["advisory_warning"] = True
+
+            if (
+                (self.config.strict_mutant and mutant_bad)
+                or evidence["baseline"]["verdict"] != "fail"
+                or evidence["gold"]["verdict"] != "pass"
+            ):
+                atomic_write_json(fail_file, evidence)
+                stages = (
+                    evidence.values()
+                    if self.config.strict_mutant
+                    else (evidence["baseline"], evidence["gold"])
+                )
+                if any(s["verdict"] == "infra_error" for s in stages):
+                    raise RuntimeError(f"Calibration environment failure; inspect {fail_file}")
+                raise CalibrationFailure(
+                    f"baseline={evidence['baseline']['summary']}; gold={evidence['gold']['summary']}",
+                    record=str(fail_file),
+                )
+            atomic_write_json(cal_file, evidence)
+
+        evidence = json.loads(cal_file.read_text(encoding="utf-8"))
+        for name in ("baseline", "gold", "mutant"):
+            if name not in evidence:
+                continue
+            log_file = version_dir / f"{name}.log"
+            if sha256_file(log_file) != evidence[name]["log_sha256"]:
+                raise ValueError(f"Calibration log checksum mismatch: {name}")
+
+        if self.config.enable_redteam and (task_dir / "source.json").is_file():
+            rt = redteam_mutant(
+                task_dir,
+                version_dir / "redteam.json",
+                version_dir / "redteam.patch",
+                version_dir / "redteam.log",
+                llm=self.llm,
+                verifier=self.verifier,
+                config=self.config,
+            )
+            evidence["redteam"] = {
+                k: rt[k]
+                for k in (
+                    "strategy",
+                    "description",
+                    "verdict",
+                    "weak_verifier",
+                    "patch_sha256",
+                    "log_sha256",
+                )
+                if k in rt
+            }
+        return evidence
+
+    def _record_memory_lesson(
+        self,
+        task_dir: Path,
+        *,
+        findings: list[str],
+        improvements: list[str],
+        kind: str,
+    ) -> None:
+        if not (self.config.enable_pitfall_memory and self.memory_store is not None):
+            return
+        meta = json.loads((task_dir / "source.json").read_text(encoding="utf-8"))
+        self.memory_store.record_lesson(
+            repo=str(meta.get("repo", "")),
+            source_task_id=str(meta.get("id") or task_dir.name),
+            source_pr=meta.get("number"),
+            paths=list(meta.get("source_paths") or []) + list(meta.get("test_paths") or []),
+            findings=findings,
+            improvements=improvements,
+            kind=kind,
+        )
+
+    def _run_blind_trial(
+        self,
+        release_dir: Path,
+        solver: SolverAdapter,
+        attempt_dir: Path,
+    ) -> dict[str, Any]:
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="stoiceval-blind-work-") as td:
+            work = Path(td) / "repo"
+            unpack_blind_workspace(release_dir, work)
+            attempt = solver.solve(
+                workspace=work,
+                attempt_dir=attempt_dir,
+                timeout_sec=self.config.trial_timeout_sec,
+            )
+        if attempt.error is not None:
+            return {
+                "model": solver.name,
+                "verdict": "infra_error",
+                "error": attempt.error,
+                "timed_out": attempt.timed_out,
+                "seconds": attempt.seconds,
+                "attempt": str(attempt_dir),
+            }
+        graded = self.verifier.grade(
+            release_dir, attempt.patch_path, attempt_dir / "grade.log"
+        )
+        return {
+            "model": solver.name,
+            "verdict": graded.verdict,
+            "summary": graded.summary,
+            "timed_out": attempt.timed_out,
+            "solver_seconds": attempt.seconds,
+            "grade_seconds": graded.seconds,
+            "patch_sha256": sha256_file(attempt.patch_path),
+            "log_sha256": graded.log_sha256,
+            "attempt": str(attempt_dir),
+        }
+
+    def process_task(
+        self,
+        source_dir: Path,
+        work_root: Path,
+        *,
+        prepare_only: bool = False,
+        amendments_dir: Path | None = None,
+        on_approved: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        """Run the complete pipeline on one materialized task package."""
+        if amendments_dir is not None:
+            source_dir = amend_checks(source_dir, amendments_dir, work_root / "amended")
+
+        source_key = task_fingerprint(source_dir, verifier_salt=self.verifier.identity)
+        if self.config.enable_precalibrate:
+            self.pre_calibrate(source_dir, work_root, source_key)
+
+        current_source = source_dir
+        previous_draft: dict[str, Any] | None = None
+        if self.config.enable_authoring:
+            current_source = author_task(
+                source_dir,
+                work_root,
+                source_key,
+                llm=self.llm,
+                config=self.config,
+                memory_store=self.memory_store,
+            )
+            if (current_source / "author.json").is_file():
+                previous_draft = json.loads(
+                    (current_source / "author.json").read_text(encoding="utf-8")
+                ).get("draft")
+
+        for rework_round in range(self.config.max_author_reworks + 1):
+            ident = task_fingerprint(current_source, verifier_salt=self.verifier.identity)
+            version_dir = work_root / "tasks" / current_source.name / ident
+            version_dir.mkdir(parents=True, exist_ok=True)
+
+            with file_lock(version_dir / "lock"):
+                task_dir = freeze_task(current_source, version_dir / "original")
+                task_ident = task_fingerprint(task_dir, verifier_salt=self.verifier.identity)
+                if task_ident != ident:
+                    raise ValueError("Frozen task checksum mismatch")
+
+                evidence = self.calibrate_task(task_dir, version_dir)
+
+                accepted = False
+                last_decision: dict[str, Any] = {}
+                last_record_path: Path | None = None
+                for rev in range(self.config.max_review_revisions):
+                    folder = version_dir / f"review-{rev}"
+                    folder.mkdir(exist_ok=True)
+                    rec_path = folder / "decision.json"
+                    review_evidence = dict(evidence)
+                    if self.config.enable_blind_probe:
+                        probe = blind_spec_probe(
+                            task_dir,
+                            folder / "blind-probe.json",
+                            probe_provider=self.probe_provider,
+                            config=self.config,
+                        )
+                        review_evidence["blind_probe"] = {
+                            k: probe[k]
+                            for k in ("entry_points", "expected_behaviors", "ambiguities", "confidence")
+                        }
+                    decision = review_task(
+                        task_dir,
+                        review_evidence,
+                        rec_path,
+                        llm=self.llm,
+                        config=self.config,
+                    )
+                    _, expected_hashes = build_review_inputs(task_dir, review_evidence)
+                    if decision.get("inputs_sha256") != expected_hashes:
+                        raise ValueError("Review input checksum mismatch")
+                    validate_review_decision(
+                        {
+                            k: decision[k]
+                            for k in ("decision", "findings", "improvements", "revised_instruction")
+                        },
+                        review_evidence,
+                        reference_patch=(task_dir / "reference.patch").read_text(encoding="utf-8"),
+                    )
+                    last_decision = decision
+                    last_record_path = rec_path
+                    if decision["decision"] == "accept":
+                        accepted = True
+                        break
+                    replacement = decision.get("revised_instruction")
+                    if (
+                        decision["decision"] == "revise"
+                        and isinstance(replacement, str)
+                        and replacement.strip()
+                        and rev + 1 < self.config.max_review_revisions
+                    ):
+                        task_dir = freeze_task(
+                            task_dir,
+                            folder / "revision",
+                            overrides={"instruction.md": replacement.rstrip() + "\n"},
+                        )
+                        task_ident = task_fingerprint(
+                            task_dir, verifier_salt=self.verifier.identity
+                        )
+                        continue
+                    break
+
+                if not accepted:
+                    self._record_memory_lesson(
+                        task_dir,
+                        findings=list(last_decision.get("findings") or []),
+                        improvements=list(last_decision.get("improvements") or []),
+                        kind=f"review_{last_decision.get('decision', 'reject')}",
+                    )
+                    can_rework = (
+                        self.config.enable_authoring
+                        and last_decision.get("decision") == "revise"
+                        and rework_round < self.config.max_author_reworks
+                    )
+                    if can_rework:
+                        current_source = author_task(
+                            source_dir,
+                            work_root,
+                            source_key,
+                            llm=self.llm,
+                            config=self.config,
+                            memory_store=self.memory_store,
+                            review_feedback={
+                                "round": rework_round + 1,
+                                "findings": last_decision.get("findings", []),
+                                "improvements": last_decision.get("improvements", []),
+                                "redteam": evidence.get("redteam"),
+                            },
+                            previous_draft=previous_draft,
+                        )
+                        if (current_source / "author.json").is_file():
+                            previous_draft = json.loads(
+                                (current_source / "author.json").read_text(encoding="utf-8")
+                            ).get("draft")
+                        continue
+                    return {
+                        "id": source_dir.name,
+                        "repo": json.loads((task_dir / "source.json").read_text(encoding="utf-8")).get("repo"),
+                        "status": last_decision.get("decision", "reject"),
+                        "record": str(last_record_path) if last_record_path else None,
+                    }
+
+                release_dir = freeze_task(task_dir, version_dir / "release")
+                release_id = task_fingerprint(release_dir, verifier_salt=self.verifier.identity)
+                if release_id != task_ident:
+                    raise ValueError("Frozen release fingerprint mismatch")
+
+                repo_name = json.loads((release_dir / "source.json").read_text(encoding="utf-8"))["repo"]
+                approved_record = {
+                    "id": source_dir.name,
+                    "repo": repo_name,
+                    "status": "approved",
+                    "version": release_id,
+                    "release": str(release_dir),
+                    "review": str(last_record_path),
+                    "score_eligible": True,
+                }
+                if on_approved is not None:
+                    on_approved(approved_record)
+                if prepare_only or not self.solvers:
+                    return approved_record
+
+                scores: dict[str, dict[str, Any]] = {}
+                for solver in self.solvers:
+                    solver_dir = version_dir / "trials" / solver.name
+                    solver_dir.mkdir(parents=True, exist_ok=True)
+                    res_path = solver_dir / "result.json"
+                    if res_path.is_file():
+                        cached = json.loads(res_path.read_text(encoding="utf-8"))
+                        if cached.get("release") == release_id and cached.get("verdict") in {"pass", "fail"}:
+                            scores[solver.name] = cached
+                            continue
+                    attempt_dir = Path(tempfile.mkdtemp(prefix="attempt-", dir=solver_dir))
+                    trial_res = self._run_blind_trial(release_dir, solver, attempt_dir)
+                    trial_res["release"] = release_id
+                    atomic_write_json(res_path, trial_res)
+                    scores[solver.name] = trial_res
+
+                all_graded = all(r.get("verdict") in {"pass", "fail"} for r in scores.values())
+                out: dict[str, Any] = {
+                    "id": source_dir.name,
+                    "repo": repo_name,
+                    "status": "evaluated" if all_graded else "infra_error",
+                    "version": release_id,
+                    "release": str(release_dir),
+                    "review": str(last_record_path),
+                    "models": scores,
+                    "score_eligible": True,
+                }
+
+                if out["status"] == "evaluated" and self.config.enable_arbitrator:
+                    arb_path = version_dir / "arbitration.json"
+                    arb = arbitrate_trials(
+                        release_dir,
+                        scores,
+                        arb_path,
+                        llm=self.llm,
+                        config=self.config,
+                    )
+                    if arb.get("classification") not in (None, "NONE"):
+                        out["arbitration"] = arb
+                        out["score_eligible"] = bool(arb["score_eligible"])
+                        out["score_audit_classification"] = arb["classification"]
+                        out["score_audit_record"] = str(arb.get("record_path") or arb_path)
+                        out["score_audit_evidence"] = arb["evidence"]
+                        if not arb["score_eligible"]:
+                            self._record_memory_lesson(
+                                release_dir,
+                                findings=list(arb.get("evidence") or []),
+                                improvements=[f"Arbitrator flagged {arb['classification']}"],
+                                kind=f"arbitration_{arb['classification'].lower()}",
+                            )
+                return out
+
+        raise AuthorHold("Exhausted maximum rework attempts")
+
+    def run_cycle(
+        self,
+        *,
+        state_dir: Path,
+        out_dir: Path,
+        repos: list[str],
+        per_repo: int = 1,
+        bootstrap_days: int = 15,
+        prepare_only: bool = False,
+        fetch_fn: Callable[[str, datetime, datetime], list[dict[str, Any]]] = discover_merged_prs,
+        api_fn: Callable[[str], Any] = github_rest_get,
+    ) -> dict[str, Any]:
+        """Scan repositories, nominate PRs, materialize packages, and run the full pipeline."""
+        out_dir.mkdir(parents=True, exist_ok=True)
+        db = connect_queue(state_dir)
+        now = datetime.now(UTC).replace(microsecond=0)
+        since = now - timedelta(days=bootstrap_days)
+        consumer = str(out_dir.resolve())
+        results: list[dict[str, Any]] = []
+        try:
+            for repo in repos:
+                norm_repo = repo.strip().lower()
+                scan_repository(
+                    db,
+                    norm_repo,
+                    now,
+                    fetch=fetch_fn,
+                    bootstrap_days=bootstrap_days,
+                )
+                window = read_queued_window(db, norm_repo, consumer, since, limit=20)
+                if window is None:
+                    continue
+                recipes, _trace = nominate_from_queue(
+                    db,
+                    window,
+                    config=self.config,
+                    per_repo=per_repo,
+                    api_fn=api_fn,
+                )
+                for recipe in recipes:
+                    try:
+                        pkg = materialize_recipe(
+                            recipe,
+                            out_dir / "packages",
+                            config=self.config,
+                            db=db,
+                            window=window,
+                            api_fn=api_fn,
+                        )
+                        res = self.process_task(pkg, out_dir, prepare_only=prepare_only)
+                    except (AuthorHold, CalibrationFailure) as exc:
+                        res = {
+                            "id": recipe["id"],
+                            "repo": norm_repo,
+                            "status": "rejected_gate",
+                            "error": str(exc),
+                        }
+                    except Exception as exc:
+                        res = {
+                            "id": recipe["id"],
+                            "repo": norm_repo,
+                            "status": "infra_error",
+                            "error": str(exc),
+                        }
+                    results.append(res)
+                    record_task_version(
+                        db,
+                        norm_repo,
+                        int(recipe["number"]),
+                        str(res.get("version") or "unfrozen"),
+                        recipe["id"],
+                        str(res.get("status") or "unknown"),
+                        res,
+                    )
+                commit_consumer_offset(db, consumer, norm_repo, window["new_rows"][norm_repo][1])
+        finally:
+            db.close()
+
+        report = {
+            "generated_at": now.isoformat().replace("+00:00", "Z"),
+            "models": [s.name for s in self.solvers],
+            "tasks": results,
+        }
+        atomic_write_json(out_dir / "index.json", report)
+        atomic_write_text(out_dir / "REPORT.md", render_markdown_report(report, out_dir))
+        return report
+
+    def follow_forever(
+        self,
+        *,
+        state_dir: Path,
+        out_dir: Path,
+        repos: list[str],
+        interval_sec: int = 900,
+        per_repo: int = 2,
+        bootstrap_days: int = 15,
+        prepare_only: bool = False,
+        max_rounds: int | None = None,
+    ) -> None:
+        """Continuous daemon loop polling repositories and processing newly merged PRs."""
+        rounds = 0
+        while max_rounds is None or rounds < max_rounds:
+            self.run_cycle(
+                state_dir=state_dir,
+                out_dir=out_dir,
+                repos=repos,
+                per_repo=per_repo,
+                bootstrap_days=bootstrap_days,
+                prepare_only=prepare_only,
+            )
+            rounds += 1
+            if max_rounds is not None and rounds >= max_rounds:
+                break
+            time.sleep(max(1, interval_sec))

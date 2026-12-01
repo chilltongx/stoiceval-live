@@ -1,0 +1,25 @@
+{
+  "repositories": [
+    {
+      "repo": "pallets/click",
+      "source_prefix": "src/click/",
+      "allowed_prefixes": ["src/click/"],
+      "test_prefix": "tests/",
+      "python_roots": ["src", "."],
+      "pytest_args": [],
+      "docker_image": "python:3.12-slim",
+      "timeout_sec": 180
+    },
+    {
+      "repo": "your-org/your-python-repo",
+      "source_prefix": "src/your_pkg/",
+      "allowed_prefixes": ["src/your_pkg/"],
+      "test_prefix": "tests/",
+      "python_roots": ["src", "."],
+      "pytest_args": ["-o", "addopts="],
+      "include_support_files": true,
+      "docker_image": "your-registry/your-repo-test:py312",
+      "timeout_sec": 240
+    }
+  ]
+}
