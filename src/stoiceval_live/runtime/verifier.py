@@ -1,11 +1,12 @@
-"""Offline pytest verifiers (local isolated workspace and network-disabled Docker)."""
+"""Offline multi-language verifiers with dual-track F2P/P2P JUnit grading."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -13,8 +14,8 @@ import time
 from typing import Any, Protocol
 import xml.etree.ElementTree as ET
 
-from stoiceval_live.package.packager import unpack_blind_workspace
-from stoiceval_live.utils import run_pgroup, sha256_file
+from stoiceval_live.runtime.runners import get_runner
+from stoiceval_live.utils import run_pgroup, sha256_file, unpack_blind_workspace
 
 
 @dataclass
@@ -26,6 +27,12 @@ class GradeResult:
     log_path: str
     log_sha256: str
     target_failures: list[str]
+    scope: str = "all"
+    check_outcomes: dict[str, str] = field(default_factory=dict)
+    f2p_passed: int = 0
+    f2p_failed: int = 0
+    p2p_passed: int = 0
+    p2p_failed: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -36,6 +43,12 @@ class GradeResult:
             "log_path": self.log_path,
             "log_sha256": self.log_sha256,
             "target_failures": list(self.target_failures),
+            "scope": self.scope,
+            "check_outcomes": dict(self.check_outcomes),
+            "f2p_passed": self.f2p_passed,
+            "f2p_failed": self.f2p_failed,
+            "p2p_passed": self.p2p_passed,
+            "p2p_failed": self.p2p_failed,
         }
 
 
@@ -50,7 +63,72 @@ class VerifierBackend(Protocol):
         task_dir: Path,
         candidate_patch: Path | None,
         log_path: Path,
+        *,
+        scope: str = "all",
     ) -> GradeResult: ...
+
+
+def resolve_scoped_checks(
+    meta: dict[str, Any], scope: str = "all"
+) -> tuple[list[str], list[str], list[str]]:
+    """Return `(active_checks, f2p_checks, p2p_checks)` for a grading scope."""
+    f2p = list(dict.fromkeys(meta.get("f2p_checks") or meta.get("checks") or []))
+    f2p_set = set(f2p)
+    p2p = [c for c in dict.fromkeys(meta.get("p2p_checks") or []) if c not in f2p_set]
+    if scope == "f2p":
+        return f2p, f2p, p2p
+    if scope == "p2p":
+        return p2p, f2p, p2p
+    return list(dict.fromkeys([*f2p, *p2p])), f2p, p2p
+
+
+def _build_apply_patch_cmd(
+    meta: dict[str, Any],
+    candidate_patch: Path,
+    *,
+    ignore_whitespace: bool = False,
+) -> list[str]:
+    globs = list(meta.get("source_globs") or [])
+    if not globs:
+        globs = [str(meta.get("source_glob", "**"))]
+    cmd = ["git", "apply"]
+    if ignore_whitespace:
+        cmd.append("--ignore-whitespace")
+    for glob in globs:
+        if glob:
+            cmd.append(f"--include={glob}")
+    for excl in meta.get("excluded_source_globs") or ():
+        if excl:
+            cmd.append(f"--exclude={excl}")
+    for test_path in meta.get("test_paths") or ():
+        if test_path:
+            cmd.append(f"--exclude={test_path}")
+    cmd.append(str(candidate_patch.resolve()))
+    return cmd
+
+
+def _apply_candidate_patch(
+    meta: dict[str, Any],
+    candidate_patch: Path,
+    cwd: Path,
+) -> subprocess.CompletedProcess[str]:
+    """Apply candidate patch, retrying with --ignore-whitespace for CRLF/LF mismatches."""
+    applied = subprocess.run(
+        _build_apply_patch_cmd(meta, candidate_patch),
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if applied.returncode != 0:
+        applied = subprocess.run(
+            _build_apply_patch_cmd(meta, candidate_patch, ignore_whitespace=True),
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    return applied
 
 
 def _module_parts_match(cn_mod: list[str], mod_parts: list[str]) -> bool:
@@ -61,23 +139,76 @@ def _module_parts_match(cn_mod: list[str], mod_parts: list[str]) -> bool:
     return cn_mod[-len(mod_parts) :] == mod_parts
 
 
-def match_junit_cases(check: str, cases: list[ET.Element]) -> list[ET.Element]:
-    """Return JUnit testcase elements matching a pytest selector."""
+def match_junit_cases(
+    check: str,
+    cases: list[ET.Element],
+    *,
+    runner: str = "pytest",
+) -> list[ET.Element]:
+    """Return JUnit testcase elements matching a runner-specific selector."""
+    if runner == "cargo-nextest":
+        target = check.split("::")[-1] if "::" in check else Path(check).stem
+        return [
+            node
+            for node in cases
+            if (node.get("name") or "") == target
+            or (node.get("name") or "").endswith("::" + target)
+            or ("::" not in check and target in (node.get("classname") or ""))
+        ]
+
+    if runner == "go-test":
+        if "::" in check:
+            pkg_part, fn = check.split("::", 1)
+            pkg_norm = pkg_part.lstrip("./")
+            matched_go: list[ET.Element] = []
+            for node in cases:
+                name = node.get("name") or ""
+                cn = (node.get("classname") or "").lstrip("./")
+                if not (name == fn or name.startswith(fn + "/")):
+                    continue
+                if pkg_norm and cn and not (cn == pkg_norm or cn.endswith("/" + pkg_norm)):
+                    continue
+                matched_go.append(node)
+            return matched_go
+        pkg_norm = check.lstrip("./")
+        return [
+            node
+            for node in cases
+            if not pkg_norm or (node.get("classname") or "").endswith(pkg_norm)
+        ]
+
+    if runner == "vitest":
+        if "::" in check:
+            file_part, title = check.split("::", 1)
+            matched_v: list[ET.Element] = []
+            for node in cases:
+                name = node.get("name") or ""
+                cn = node.get("classname") or ""
+                if file_part and cn and not cn.endswith(file_part):
+                    continue
+                if name == title or name.endswith(" > " + title) or title in name:
+                    matched_v.append(node)
+            return matched_v
+        return [
+            node for node in cases if (node.get("classname") or "").endswith(check)
+        ]
+
+    # Default: pytest JUnit matching
     if "::" in check:
         file_part, *node_parts = check.split("::")
-        fn: str | None = node_parts[-1]
+        fn_name: str | None = node_parts[-1]
         class_parts = node_parts[:-1]
     else:
         file_part = check
-        fn = None
+        fn_name = None
         class_parts = []
     mod_parts = [p for p in Path(file_part).with_suffix("").parts if p not in (".", "")]
     matched: list[ET.Element] = []
     for node in cases:
         cn_parts = [p for p in (node.get("classname") or "").split(".") if p]
         name = node.get("name") or ""
-        if fn is not None:
-            if not (name == fn or name.startswith(fn + "[")):
+        if fn_name is not None:
+            if not (name == fn_name or name.startswith(fn_name + "[")):
                 continue
             if class_parts:
                 if (
@@ -103,25 +234,75 @@ def match_junit_cases(check: str, cases: list[ET.Element]) -> list[ET.Element]:
     return matched
 
 
+def analyze_junit_checks(
+    report_path: Path,
+    checks: list[str],
+    *,
+    runner: str = "pytest",
+) -> dict[str, str]:
+    """Classify each requested check selector from a JUnit XML report."""
+    if not report_path.exists():
+        return {}
+    try:
+        cases = ET.parse(report_path).findall(".//testcase")
+    except ET.ParseError:
+        return {}
+    outcomes: dict[str, str] = {}
+    for chk in checks:
+        matched = match_junit_cases(chk, cases, runner=runner)
+        if not matched:
+            outcomes[chk] = "missing"
+        elif any(c.find("error") is not None for c in matched):
+            outcomes[chk] = "error"
+        elif any(c.find("failure") is not None for c in matched):
+            outcomes[chk] = "fail"
+        elif all(c.find("skipped") is not None for c in matched):
+            outcomes[chk] = "skip"
+        else:
+            outcomes[chk] = "pass"
+    return outcomes
+
+
+def _summarize_track_counts(
+    outcomes: dict[str, str],
+    f2p_checks: list[str],
+    p2p_checks: list[str],
+) -> tuple[int, int, int, int]:
+    f2p_pass = sum(1 for c in f2p_checks if outcomes.get(c) == "pass")
+    f2p_fail = sum(1 for c in f2p_checks if outcomes.get(c) in {"fail", "error"})
+    p2p_pass = sum(1 for c in p2p_checks if outcomes.get(c) == "pass")
+    p2p_fail = sum(1 for c in p2p_checks if outcomes.get(c) in {"fail", "error"})
+    return f2p_pass, f2p_fail, p2p_pass, p2p_fail
+
+
 def evaluate_junit_report(
     report_path: Path,
     pytest_returncode: int,
     meta: dict[str, Any],
+    *,
+    requested_checks: list[str] | None = None,
 ) -> tuple[int, str]:
     """Validate JUnit XML integrity: reject empty, errored, or silently skipped suites."""
     if pytest_returncode not in (0, 1) or not report_path.exists():
-        return 2, "NOT_EVALUATED: pytest did not complete"
-    cases = ET.parse(report_path).findall(".//testcase")
+        return 2, "NOT_EVALUATED: test runner did not complete"
+    try:
+        cases = ET.parse(report_path).findall(".//testcase")
+    except ET.ParseError:
+        return 2, "NOT_EVALUATED: malformed JUnit XML report"
     errored = [c for c in cases if c.find("error") is not None]
     executed = [
         c for c in cases if c.find("error") is None and c.find("skipped") is None
     ]
     if not executed or errored:
         return 2, "NOT_EVALUATED: empty, errored, or all-skipped checks"
+    checks_to_verify = (
+        requested_checks if requested_checks is not None else list(meta.get("checks", ()))
+    )
+    runner = str(meta.get("runner") or "pytest")
     if pytest_returncode == 0 and not meta.get("allow_partial_skips"):
         skipped_checks = []
-        for check in meta.get("checks", ()):
-            matched = match_junit_cases(check, cases)
+        for check in checks_to_verify:
+            matched = match_junit_cases(check, cases, runner=runner)
             if matched and all(c.find("skipped") is not None for c in matched):
                 skipped_checks.append(check)
         if skipped_checks:
@@ -136,72 +317,99 @@ def _extract_target_failures(log_text: str) -> list[str]:
     return [
         line[:600]
         for line in log_text.splitlines()
-        if line.startswith(("FAILED ", "SUBFAILED", "FAIL:", "INVALID_PATCH"))
+        if line.startswith(("FAILED ", "SUBFAILED", "FAIL:", "INVALID_PATCH", "--- FAIL:"))
     ][:25]
 
 
 class LocalPytestVerifier:
-    """Isolated temp-dir pytest grader with source-glob filtering and JUnit integrity checks."""
+    """Isolated temp-dir multi-runner grader with multi-glob filtering and JUnit integrity checks."""
 
     def __init__(
         self,
         *,
         python_by_repo: dict[str, str] | None = None,
+        executable_by_repo: dict[str, str] | None = None,
         default_python: str | None = None,
     ) -> None:
         self.python_by_repo = {
             k.lower(): v for k, v in (python_by_repo or {}).items()
         }
+        self.executable_by_repo = {
+            k.lower(): v for k, v in (executable_by_repo or {}).items()
+        }
         self.default_python = default_python or sys.executable
 
     @property
     def identity(self) -> str:
-        return f"local-pytest-v1:{sha256_file(Path(__file__))[:16]}"
+        return f"local-runner-v2:{sha256_file(Path(__file__))[:16]}"
 
-    def _python_for(self, repo: str) -> str:
-        return self.python_by_repo.get(repo.lower(), self.default_python)
+    def _executable_for(self, repo: str, runner_name: str) -> str | None:
+        norm = repo.lower()
+        if norm in self.executable_by_repo:
+            return self.executable_by_repo[norm]
+        if runner_name == "pytest":
+            return self.python_by_repo.get(norm, self.default_python)
+        return None
 
     def grade(
         self,
         task_dir: Path,
         candidate_patch: Path | None,
         log_path: Path,
+        *,
+        scope: str = "all",
     ) -> GradeResult:
         meta = json.loads((task_dir / "source.json").read_text(encoding="utf-8"))
-        py = self._python_for(str(meta.get("repo", "")))
+        repo_name = str(meta.get("repo", ""))
+        runner_name = str(meta.get("runner") or "pytest")
+        adapter = get_runner(runner_name)
+        exe = self._executable_for(repo_name, runner_name)
+        active_checks, f2p_checks, p2p_checks = resolve_scoped_checks(meta, scope=scope)
         timeout = int(meta.get("timeout_sec", 180))
+        if scope == "p2p":
+            timeout = max(timeout, int(meta.get("p2p_timeout_sec", 300)))
+
         started = time.monotonic()
         log_path.parent.mkdir(parents=True, exist_ok=True)
         logs: list[str] = []
         rc = 2
         summary = "NOT_EVALUATED"
+        outcomes: dict[str, str] = {}
+
+        if not active_checks:
+            logs.append(f"PASS (no checks in scope={scope})")
+            return self._finalize(
+                log_path, logs, 0, "PASS", started, scope=scope, outcomes={}, f2p=f2p_checks, p2p=p2p_checks
+            )
 
         with tempfile.TemporaryDirectory(prefix="stoiceval-grade-") as scratch:
-            work = Path(scratch) / "repo"
+            scratch_path = Path(scratch)
+            work = scratch_path / "repo"
             unpack_blind_workspace(task_dir, work)
 
             if candidate_patch is not None and candidate_patch.stat().st_size > 0:
-                source_glob = str(meta.get("source_glob", "**"))
-                apply_cmd = [
-                    "git",
-                    "apply",
-                    f"--include={source_glob}",
-                    str(candidate_patch.resolve()),
-                ]
-                applied = subprocess.run(
-                    apply_cmd, cwd=work, capture_output=True, text=True
-                )
+                applied = _apply_candidate_patch(meta, candidate_patch, work)
                 if applied.returncode != 0:
                     logs.append(applied.stdout + applied.stderr)
                     logs.append("INVALID_PATCH")
-                    rc, summary = 1, "INVALID_PATCH"
-                    return self._finalize(log_path, logs, rc, summary, started)
+                    return self._finalize(
+                        log_path,
+                        logs,
+                        1,
+                        "INVALID_PATCH",
+                        started,
+                        scope=scope,
+                        outcomes=outcomes,
+                        f2p=f2p_checks,
+                        p2p=p2p_checks,
+                    )
 
             applied_tests = subprocess.run(
                 ["git", "apply", str((task_dir / "tests.patch").resolve())],
                 cwd=work,
                 capture_output=True,
                 text=True,
+                check=False,
             )
             if applied_tests.returncode != 0:
                 logs.append(applied_tests.stdout + applied_tests.stderr)
@@ -211,43 +419,117 @@ class LocalPytestVerifier:
                 else:
                     logs.append("NOT_EVALUATED: tests.patch failed to apply on baseline")
                     rc, summary = 2, "NOT_EVALUATED: tests.patch failed to apply on baseline"
-                return self._finalize(log_path, logs, rc, summary, started)
+                return self._finalize(
+                    log_path,
+                    logs,
+                    rc,
+                    summary,
+                    started,
+                    scope=scope,
+                    outcomes=outcomes,
+                    f2p=f2p_checks,
+                    p2p=p2p_checks,
+                )
 
-            roots = meta.get("python_roots") or [meta.get("python_root", ".")]
-            env = {
-                **os.environ,
-                "PYTHONPATH": os.pathsep.join(str(work / r) for r in roots),
-                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
-                "PYTEST_ADDOPTS": "",
-            }
+            env = adapter.build_env(work, meta, dict(os.environ))
 
-            if "required_export" in meta:
-                mod_name, sym_name = meta["required_export"]
-                probe_rc, probe_msg = self._probe_export(py, mod_name, sym_name, work, env, timeout)
-                if probe_rc != 0:
-                    logs.append(probe_msg)
-                    return self._finalize(log_path, logs, probe_rc, probe_msg, started)
+            # Optional build step for compiled / hybrid repositories (Rust/C++/TS extensions)
+            build_cmd = [str(part) for part in (meta.get("build_cmd") or ())]
+            if build_cmd:
+                build_out = scratch_path / "build.out"
+                try:
+                    with build_out.open("w", encoding="utf-8") as bf:
+                        bproc = run_pgroup(
+                            build_cmd,
+                            cwd=work,
+                            env=env,
+                            timeout=timeout,
+                            stdout=bf,
+                            stderr=subprocess.STDOUT,
+                        )
+                    logs.append(build_out.read_text(encoding="utf-8", errors="replace"))
+                    if bproc.returncode != 0:
+                        msg = (
+                            "FAIL: build_cmd failed on candidate patch"
+                            if candidate_patch is not None
+                            else "NOT_EVALUATED: build_cmd failed on baseline"
+                        )
+                        logs.append(msg)
+                        return self._finalize(
+                            log_path,
+                            logs,
+                            1 if candidate_patch is not None else 2,
+                            msg,
+                            started,
+                            scope=scope,
+                            outcomes=outcomes,
+                            f2p=f2p_checks,
+                            p2p=p2p_checks,
+                        )
+                except subprocess.TimeoutExpired:
+                    if build_out.exists():
+                        logs.append(build_out.read_text(encoding="utf-8", errors="replace"))
+                    logs.append("NOT_EVALUATED: build_cmd timeout")
+                    return self._finalize(
+                        log_path,
+                        logs,
+                        2,
+                        "NOT_EVALUATED: build_cmd timeout",
+                        started,
+                        scope=scope,
+                        outcomes=outcomes,
+                        f2p=f2p_checks,
+                        p2p=p2p_checks,
+                    )
 
-            for mod_name in meta.get("required_modules") or ():
-                probe_rc, probe_msg = self._probe_module(py, mod_name, work, env, timeout)
-                if probe_rc != 0:
-                    logs.append(probe_msg)
-                    return self._finalize(log_path, logs, probe_rc, probe_msg, started)
+            if runner_name == "pytest" and scope != "p2p":
+                py = exe or self.default_python
+                if "required_export" in meta:
+                    mod_name, sym_name = meta["required_export"]
+                    probe_rc, probe_msg = self._probe_export(
+                        py, mod_name, sym_name, work, env, timeout
+                    )
+                    if probe_rc != 0:
+                        logs.append(probe_msg)
+                        return self._finalize(
+                            log_path,
+                            logs,
+                            probe_rc,
+                            probe_msg,
+                            started,
+                            scope=scope,
+                            outcomes=outcomes,
+                            f2p=f2p_checks,
+                            p2p=p2p_checks,
+                        )
 
-            report = Path(scratch) / "result.xml"
-            pytest_out = Path(scratch) / "pytest.out"
-            cmd = [
-                py,
-                "-m",
-                "pytest",
-                "-q",
-                "--junitxml",
-                str(report),
-                *meta.get("pytest_args", []),
-                *meta["checks"],
-            ]
+                for mod_name in meta.get("required_modules") or ():
+                    probe_rc, probe_msg = self._probe_module(py, mod_name, work, env, timeout)
+                    if probe_rc != 0:
+                        logs.append(probe_msg)
+                        return self._finalize(
+                            log_path,
+                            logs,
+                            probe_rc,
+                            probe_msg,
+                            started,
+                            scope=scope,
+                            outcomes=outcomes,
+                            f2p=f2p_checks,
+                            p2p=p2p_checks,
+                        )
+
+            report = scratch_path / "result.xml"
+            runner_out = scratch_path / "runner.out"
+            cmd = adapter.build_command(
+                active_checks,
+                report_path=report,
+                extra_args=list(meta.get("pytest_args", [])),
+                executable=exe,
+                scratch_dir=scratch_path,
+            )
             try:
-                with pytest_out.open("w", encoding="utf-8") as out_f:
+                with runner_out.open("w", encoding="utf-8") as out_f:
                     proc = run_pgroup(
                         cmd,
                         cwd=work,
@@ -256,17 +538,33 @@ class LocalPytestVerifier:
                         stdout=out_f,
                         stderr=subprocess.STDOUT,
                     )
-                logs.append(pytest_out.read_text(encoding="utf-8", errors="replace"))
-                rc, summary = evaluate_junit_report(report, int(proc.returncode or 0), meta)
+                logs.append(runner_out.read_text(encoding="utf-8", errors="replace"))
+                outcomes = analyze_junit_checks(report, active_checks, runner=runner_name)
+                rc, summary = evaluate_junit_report(
+                    report,
+                    int(proc.returncode or 0),
+                    meta,
+                    requested_checks=active_checks,
+                )
                 logs.append(summary)
             except subprocess.TimeoutExpired:
-                if pytest_out.exists():
-                    logs.append(pytest_out.read_text(encoding="utf-8", errors="replace"))
+                if runner_out.exists():
+                    logs.append(runner_out.read_text(encoding="utf-8", errors="replace"))
                 summary = "NOT_EVALUATED: verifier timeout"
                 logs.append(summary)
                 rc = 2
 
-        return self._finalize(log_path, logs, rc, summary, started)
+        return self._finalize(
+            log_path,
+            logs,
+            rc,
+            summary,
+            started,
+            scope=scope,
+            outcomes=outcomes,
+            f2p=f2p_checks,
+            p2p=p2p_checks,
+        )
 
     def _probe_export(
         self,
@@ -341,10 +639,16 @@ class LocalPytestVerifier:
         rc: int,
         summary: str,
         started: float,
+        *,
+        scope: str,
+        outcomes: dict[str, str],
+        f2p: list[str],
+        p2p: list[str],
     ) -> GradeResult:
         text = "\n".join(part for part in logs if part).rstrip() + "\n"
         log_path.write_text(text, encoding="utf-8")
         verdict = "pass" if rc == 0 else ("fail" if rc == 1 else "infra_error")
+        f2p_p, f2p_f, p2p_p, p2p_f = _summarize_track_counts(outcomes, f2p, p2p)
         return GradeResult(
             verdict=verdict,
             summary=summary,
@@ -353,11 +657,17 @@ class LocalPytestVerifier:
             log_path=str(log_path),
             log_sha256=sha256_file(log_path),
             target_failures=_extract_target_failures(text),
+            scope=scope,
+            check_outcomes=outcomes,
+            f2p_passed=f2p_p,
+            f2p_failed=f2p_f,
+            p2p_passed=p2p_p,
+            p2p_failed=p2p_f,
         )
 
 
 class DockerPytestVerifier:
-    """Network-disabled (`--network=none`) Docker container verifier."""
+    """Network-disabled (`--network=none`) multi-runner Docker container verifier."""
 
     def __init__(
         self,
@@ -370,34 +680,53 @@ class DockerPytestVerifier:
 
     @property
     def identity(self) -> str:
-        return f"docker-pytest-v1:{sha256_file(Path(__file__))[:16]}"
+        return f"docker-runner-v2:{sha256_file(Path(__file__))[:16]}"
 
     def grade(
         self,
         task_dir: Path,
         candidate_patch: Path | None,
         log_path: Path,
+        *,
+        scope: str = "all",
     ) -> GradeResult:
         meta = json.loads((task_dir / "source.json").read_text(encoding="utf-8"))
         image = self.image_by_repo.get(str(meta.get("repo", "")).lower(), self.default_image)
+        runner_name = str(meta.get("runner") or "pytest")
+        adapter = get_runner(runner_name)
+        active_checks, f2p_checks, p2p_checks = resolve_scoped_checks(meta, scope=scope)
         timeout = int(meta.get("timeout_sec", 180))
+        if scope == "p2p":
+            timeout = max(timeout, int(meta.get("p2p_timeout_sec", 300)))
+
         started = time.monotonic()
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        outcomes: dict[str, str] = {}
+
+        if not active_checks:
+            log_path.write_text(f"PASS (no checks in scope={scope})\n", encoding="utf-8")
+            return GradeResult(
+                verdict="pass",
+                summary="PASS",
+                exit_code=0,
+                seconds=round(time.monotonic() - started, 2),
+                log_path=str(log_path),
+                log_sha256=sha256_file(log_path),
+                target_failures=[],
+                scope=scope,
+            )
 
         with tempfile.TemporaryDirectory(prefix="stoiceval-docker-") as scratch:
             scratch_path = Path(scratch)
             work = scratch_path / "repo"
             unpack_blind_workspace(task_dir, work)
             if candidate_patch is not None and candidate_patch.stat().st_size > 0:
-                source_glob = str(meta.get("source_glob", "**"))
-                applied = subprocess.run(
-                    ["git", "apply", f"--include={source_glob}", str(candidate_patch.resolve())],
-                    cwd=work,
-                    capture_output=True,
-                    text=True,
-                )
+                applied = _apply_candidate_patch(meta, candidate_patch, work)
                 if applied.returncode != 0:
-                    log_path.write_text(applied.stdout + applied.stderr + "\nINVALID_PATCH\n", encoding="utf-8")
+                    log_path.write_text(
+                        applied.stdout + applied.stderr + "\nINVALID_PATCH\n",
+                        encoding="utf-8",
+                    )
                     return GradeResult(
                         verdict="fail",
                         summary="INVALID_PATCH",
@@ -406,12 +735,14 @@ class DockerPytestVerifier:
                         log_path=str(log_path),
                         log_sha256=sha256_file(log_path),
                         target_failures=["INVALID_PATCH"],
+                        scope=scope,
                     )
             applied_tests = subprocess.run(
                 ["git", "apply", str((task_dir / "tests.patch").resolve())],
                 cwd=work,
                 capture_output=True,
                 text=True,
+                check=False,
             )
             if applied_tests.returncode != 0:
                 summary = (
@@ -419,7 +750,10 @@ class DockerPytestVerifier:
                     if candidate_patch is not None
                     else "NOT_EVALUATED: tests.patch failed to apply"
                 )
-                log_path.write_text(applied_tests.stdout + applied_tests.stderr + "\n" + summary + "\n", encoding="utf-8")
+                log_path.write_text(
+                    applied_tests.stdout + applied_tests.stderr + "\n" + summary + "\n",
+                    encoding="utf-8",
+                )
                 rc = 1 if candidate_patch is not None else 2
                 return GradeResult(
                     verdict="fail" if rc == 1 else "infra_error",
@@ -429,10 +763,30 @@ class DockerPytestVerifier:
                     log_path=str(log_path),
                     log_sha256=sha256_file(log_path),
                     target_failures=_extract_target_failures(summary),
+                    scope=scope,
                 )
 
-            roots = meta.get("python_roots") or [meta.get("python_root", ".")]
-            pypath = ":".join(f"/work/{r}" for r in roots)
+            runner_cmd, runner_env = adapter.build_docker_command(
+                active_checks,
+                report_container_path="/out/result.xml",
+                extra_args=list(meta.get("pytest_args", [])),
+                meta=meta,
+            )
+            build_cmd = [str(part) for part in (meta.get("build_cmd") or ())]
+            if build_cmd:
+                combined = (
+                    " ".join(shlex.quote(p) for p in build_cmd)
+                    + " && "
+                    + " ".join(shlex.quote(p) for p in runner_cmd)
+                )
+                container_cmd = ["bash", "-lc", combined]
+            else:
+                container_cmd = runner_cmd
+
+            env_flags: list[str] = []
+            for key, val in runner_env.items():
+                env_flags.extend(["-e", f"{key}={val}"])
+
             cmd = [
                 "docker",
                 "run",
@@ -444,21 +798,9 @@ class DockerPytestVerifier:
                 f"{scratch_path}:/out",
                 "-w",
                 "/work",
-                "-e",
-                f"PYTHONPATH={pypath}",
-                "-e",
-                "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
-                "-e",
-                "PYTEST_ADDOPTS=",
+                *env_flags,
                 image,
-                "python",
-                "-m",
-                "pytest",
-                "-q",
-                "--junitxml",
-                "/out/result.xml",
-                *meta.get("pytest_args", []),
-                *meta["checks"],
+                *container_cmd,
             ]
             out_file = scratch_path / "docker.log"
             try:
@@ -467,8 +809,13 @@ class DockerPytestVerifier:
                         cmd, timeout=timeout, stdout=handle, stderr=subprocess.STDOUT
                     )
                 raw_log = out_file.read_text(encoding="utf-8", errors="replace")
+                report_xml = scratch_path / "result.xml"
+                outcomes = analyze_junit_checks(report_xml, active_checks, runner=runner_name)
                 rc, summary = evaluate_junit_report(
-                    scratch_path / "result.xml", int(proc.returncode or 0), meta
+                    report_xml,
+                    int(proc.returncode or 0),
+                    meta,
+                    requested_checks=active_checks,
                 )
             except subprocess.TimeoutExpired:
                 raw_log = out_file.read_text(encoding="utf-8", errors="replace") if out_file.exists() else ""
@@ -477,6 +824,7 @@ class DockerPytestVerifier:
         text = raw_log.rstrip() + "\n" + summary + "\n"
         log_path.write_text(text, encoding="utf-8")
         verdict = "pass" if rc == 0 else ("fail" if rc == 1 else "infra_error")
+        f2p_p, f2p_f, p2p_p, p2p_f = _summarize_track_counts(outcomes, f2p_checks, p2p_checks)
         return GradeResult(
             verdict=verdict,
             summary=summary,
@@ -485,4 +833,15 @@ class DockerPytestVerifier:
             log_path=str(log_path),
             log_sha256=sha256_file(log_path),
             target_failures=_extract_target_failures(text),
+            scope=scope,
+            check_outcomes=outcomes,
+            f2p_passed=f2p_p,
+            f2p_failed=f2p_f,
+            p2p_passed=p2p_p,
+            p2p_failed=p2p_f,
         )
+
+
+# Explicit multi-language aliases alongside backward-compatible names
+LocalRunnerVerifier = LocalPytestVerifier
+DockerRunnerVerifier = DockerPytestVerifier

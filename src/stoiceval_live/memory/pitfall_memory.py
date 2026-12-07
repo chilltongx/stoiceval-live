@@ -235,6 +235,44 @@ def _classify_pitfall_topic(text: str) -> str:
     return "spec-ambiguity"
 
 
+REVIEW_RULE_TEXT: dict[str, str] = {
+    "label-from-nit": "If every maintainer anchor behind a request_changes/reject label is a nit, style or wording note, drop the task; such labels are not blocking defects.",
+    "label-from-question": "If the label rests only on a maintainer question, check whether the author's reply or a later code change shows a real defect; otherwise do not use it as a blocking label.",
+    "label-from-preference": "If the anchors express design or API-shape preference without a failing input or contract violation, treat the label as unsupported.",
+    "label-from-test-request": "If the anchors only ask for more tests or diagnostic assertions, the patch is not shown defective; move the task out of the blocking classes.",
+    "non-technical-reject": "A reject must rest on a technical or architectural reason; maintenance scope, ownership or process comments are merge policy, not defects.",
+    "approval-missed-defect": "Maintainer approval does not prove the patch is clean; require a blind bug-hunt with an executable PoC before freezing a merge_ready task.",
+    "anchor-misaligned": "Anchors must belong to the snapshot commit and point at lines that still match the diff; re-resolve comments against the snapshot before grading localization.",
+    "context-drift": "PR_CONTEXT must describe the snapshot, not the post-review state; strip CI widgets, rerun commands and review narration.",
+    "context-leakage": "PR_CONTEXT must not expose mentions, PR/issue links, commit hashes or the final outcome.",
+    "hardware-mismatch": "Drop tasks that depend on hardware beyond the assigned GPU (Hopper/Blackwell kernels, multi-GPU, ROCm).",
+    "env-unrunnable": "A PoC that fails on import, collection or missing build artifacts proves nothing; fix the environment before scoring.",
+    "grader-reason-mismatch": "A correct decision with an unrelated reason must not earn full credit; require anchor hit or a verified PoC.",
+}
+
+
+def _classify_review_pitfall_topic(text: str) -> str:
+    low = text.lower()
+    rules = (
+        ("grader-reason-mismatch", ("reason mismatch", "full credit", "unrelated finding", "not any of the")),
+        ("env-unrunnable", ("env_error", "modulenotfound", "no module named", "unrunnable", "_version.py")),
+        ("hardware-mismatch", ("rtx 4090", "hardware", "blackwell", "hopper", "sm100", "sm90")),
+        ("context-leakage", ("@mention", "github url", "pr/issue", "outcome spoiler", "leak")),
+        ("context-drift", ("ci widget", "rerun", "per review", "description drift", "attribution", "ci status")),
+        ("approval-missed-defect", ("merge_ready", "approved", "latent defect", "missed defect")),
+        ("anchor-misaligned", ("anchor path", "anchor mismatch", "misaligned", "line mismatch", "outdated")),
+        ("non-technical-reject", ("maintenance scope", "not maintained", "stale", "duplicate", "superseded", "disclaimer")),
+        ("label-from-test-request", ("coverage", "add a test", "diagnostic assertion", "mdtest", "test request")),
+        ("label-from-question", ("question", "asks why", "asks whether", "no failing input")),
+        ("label-from-preference", ("preference", "prefer", "api shape", "design discussion", "naming", "rename")),
+        ("label-from-nit", ("nit", "style", "wording", "formatting", "typo")),
+    )
+    for topic, keys in rules:
+        if any(k in low for k in keys):
+            return topic
+    return "label-from-nit"
+
+
 class PitfallMemoryStore:
     """Deterministic zero-token memory store that distills review/arbitration lessons."""
 
@@ -262,16 +300,28 @@ class PitfallMemoryStore:
         findings: list[str],
         improvements: list[str],
         kind: str = "review_feedback",
+        topic: str | None = None,
     ) -> dict[str, Any] | None:
-        """Deterministically distill one review/arbitration outcome into an active pitfall fact."""
+        """Deterministically distill one review/arbitration outcome into an active pitfall fact.
+
+        Review-track kinds (`review_*`) use a review-specific topic taxonomy: a generic
+        trigger->action rule plus <=200 chars of evidence, scoped to the whole repo.
+        """
         notes = [item.strip() for item in (*improvements, *findings) if item and item.strip()]
         if not notes:
             return None
-        statement = " ".join(notes)[:500]
-        topic = _classify_pitfall_topic(statement)
-        prefixes = normalize_path_prefixes(paths)
+        review_kind = kind.startswith(("review_curation", "review_arbitration", "review_probe"))
+        if review_kind:
+            topic = topic if topic in REVIEW_RULE_TEXT else _classify_review_pitfall_topic(" ".join(notes))
+            evidence = (findings[0] if findings else notes[0]).strip()[:200]
+            statement = f"{REVIEW_RULE_TEXT[topic]} Evidence: {evidence}"
+            prefixes = []
+        else:
+            statement = " ".join(notes)[:500]
+            topic = _classify_pitfall_topic(statement)
+            prefixes = normalize_path_prefixes(paths)
         fact_id = hashlib.sha256(
-            f"{repo.lower()}|{topic}|{prefixes}|{statement[:160]}".encode("utf-8")
+            f"{repo.lower()}|{topic}|{prefixes}|{statement if review_kind else statement[:160]}".encode("utf-8")
         ).hexdigest()[:16]
         fact = {
             "id": f"pitfall-{fact_id}",
@@ -333,6 +383,35 @@ class PitfallMemoryStore:
             paths=paths,
             min_score=min_score,
         )
+        # Rule floor: repo-scope review-track rule facts always apply (lexical overlap is not required).
+        review_prefixes = ("review_curation", "review_arbitration", "review_probe")
+        seen_ids = {h["id"] for h in hits}
+        seen_topics = {h.get("topic") for h in hits}
+        used_chars = sum(len(json.dumps(h, ensure_ascii=False)) for h in hits)
+        floor = sorted(
+            (
+                f
+                for f in pool
+                if str(f.get("kind", "")).startswith(review_prefixes)
+                and f.get("scope_level") == "repo"
+                and f.get("repo") in {repo.lower(), "*"}
+                and f["id"] not in seen_ids
+            ),
+            key=lambda f: str(f.get("recorded_at") or ""),
+            reverse=True,
+        )
+        for f in floor:
+            if len(hits) >= limit:
+                break
+            if f.get("topic") in seen_topics:
+                continue
+            item = {**f, "_score": 0.0}
+            est = len(json.dumps(item, ensure_ascii=False))
+            if hits and used_chars + est > max_chars:
+                continue
+            hits.append(item)
+            seen_topics.add(f.get("topic"))
+            used_chars += est
         compact = [
             {
                 "id": h["id"],

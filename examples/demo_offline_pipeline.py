@@ -82,10 +82,17 @@ def _make_demo_pr_package(root: Path) -> Path:
             "source_paths": ["src/ratelimit/__init__.py"],
             "test_paths": ["tests/test_delay.py"],
             "python_roots": ["src"],
+            "f2p_checks": [
+                "tests/test_delay.py::test_delay_capped_and_validates_attempt",
+            ],
+            "p2p_checks": [
+                "tests/test_delay.py::test_initial_delay",
+            ],
             "checks": [
                 "tests/test_delay.py::test_delay_capped_and_validates_attempt",
                 "tests/test_delay.py::test_initial_delay",
             ],
+            "task_mode": "feature_contract",
             "timeout_sec": 60,
         },
     )
@@ -128,13 +135,22 @@ def main() -> None:
                 }
             if req == {"files_to_read", "grep_patterns"}:
                 return {"files_to_read": ["src/ratelimit/__init__.py"], "grep_patterns": ["compute_delay"]}
-            if req == {"entry_points", "expected_behaviors", "ambiguities", "confidence"}:
+            if req == {
+                "entry_points",
+                "expected_behaviors",
+                "contract_ambiguities",
+                "localization_effort",
+                "confidence",
+            }:
                 payload = json.loads(prompt)
                 clear = "negative" in payload["instruction"].lower()
                 return {
                     "entry_points": ["ratelimit.compute_delay(attempt: int, base: float = 0.5, cap: float = 10.0)"],
                     "expected_behaviors": ["Return min(base * (2 ** attempt), cap)"],
-                    "ambiguities": [] if clear else ["Behavior for negative `attempt` is unspecified"],
+                    "contract_ambiguities": (
+                        [] if clear else ["Behavior for negative `attempt` is unspecified"]
+                    ),
+                    "localization_effort": [],
                     "confidence": "high" if clear else "medium",
                 }
             if req == {"decision", "findings", "improvements", "revised_instruction"}:

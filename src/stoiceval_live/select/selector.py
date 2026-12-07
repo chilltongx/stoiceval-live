@@ -1,23 +1,35 @@
-"""AST-based PR nomination, difficulty floor filtering, and screening cache."""
+"""Multi-language PR nomination, task-mode classification, difficulty filtering, and screening cache."""
 
 from __future__ import annotations
 
-import ast
 import base64
+from collections.abc import Callable
 import hashlib
 import json
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import quote
 
 from stoiceval_live.config import EngineConfig, RepoProfile
+from stoiceval_live.runtime.runners import (
+    PytestRunner,
+    added_patch_lines,
+    get_runner,
+)
 from stoiceval_live.utils import file_lock
 from stoiceval_live.watch.github import github_rest_get
 
+TASK_MODES = ("feature_contract", "bugfix_symptom", "perf_or_refactor")
+
 FIX_SIGNAL = re.compile(
     r"\b(bug|bugfix|fix(?:es|ed)?|regression|incorrect|crash(?:es)?|broken)\b", re.I
+)
+PERF_REFACTOR_SIGNAL = re.compile(
+    r"\b(perf(?:ormance)?|optimi[sz](?:e|ation|ing)?|faster|speedup|latency|"
+    r"memory|allocat\w*|refactor(?:ing)?|rewrite|consolidate|decouple)\b",
+    re.I,
 )
 EXCLUDED_SECURITY = re.compile(
     r"\b(security|cve|ghsa|exploit|malicious|ssrf|xss|arbitrary code|injection|"
@@ -44,6 +56,20 @@ NON_CODE_TITLE = re.compile(
     re.I,
 )
 NON_CODE_LABELS = frozenset({"documentation", "docs", "chore", "ci", "dependencies", "typo"})
+
+__all__ = [
+    "TASK_MODES",
+    "added_patch_lines",
+    "build_proposal",
+    "eligible_closing_issue",
+    "extract_problem_description",
+    "extract_pytest_nodes",
+    "infer_task_mode",
+    "is_eligible_unlinked_pr",
+    "is_non_code_pr",
+    "nominate_from_queue",
+    "selector_cache_key",
+]
 
 
 def is_non_code_pr(pr: dict[str, Any]) -> bool:
@@ -89,78 +115,48 @@ def is_eligible_unlinked_pr(pr: dict[str, Any]) -> bool:
     text = " ".join([str(pr.get("title") or ""), *labels])
     if EXCLUDED_SECURITY.search(text):
         return False
-    return bool(FIX_SIGNAL.search(text) or STATE_TOPIC.search(text) or HARD_FEATURE.search(text))
-
-
-def added_patch_lines(patch: str) -> list[int]:
-    at = 0
-    lines: list[int] = []
-    for line in patch.splitlines():
-        if line.startswith("@@"):
-            m = re.search(r"\+(\d+)", line)
-            if m:
-                at = int(m.group(1))
-        elif line.startswith("+"):
-            lines.append(at)
-            at += 1
-        elif line.startswith(" "):
-            at += 1
-    return lines
-
-
-def _has_skip_decorator(node: ast.AST) -> bool:
-    for dec in getattr(node, "decorator_list", ()):
-        text = ast.unparse(dec).lower()
-        if any(
-            tok in text
-            for tok in (
-                "mark.skip",
-                "skipif",
-                "unittest.skip",
-                "requires_",
-                "skip_if",
-                "pytest.skip",
-                "xfail",
-            )
-        ):
-            return True
-    return False
+    return bool(
+        FIX_SIGNAL.search(text)
+        or STATE_TOPIC.search(text)
+        or HARD_FEATURE.search(text)
+        or PERF_REFACTOR_SIGNAL.search(text)
+    )
 
 
 def extract_pytest_nodes(path: str, source_text: str, patch: str) -> tuple[list[str], list[str]]:
-    """Map added lines in a test diff to exact pytest node IDs (selected, control)."""
-    changed = set(added_patch_lines(patch))
-    tree = ast.parse(source_text)
-    selected: list[str] = []
-    selected_skipped: list[str] = []
-    control: list[str] = []
-    for item in tree.body:
-        class_skipped = isinstance(item, ast.ClassDef) and _has_skip_decorator(item)
-        methods = (
-            [(item, "")]
-            if not isinstance(item, ast.ClassDef)
-            else [
-                (member, item.name + "::")
-                for member in item.body
-                if item.name.startswith("Test")
-            ]
-        )
-        for node, prefix in methods:
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if not node.name.startswith("test_"):
-                continue
-            first = min([node.lineno] + [d.lineno for d in node.decorator_list])
-            end_line = node.end_lineno or node.lineno
-            selector = f"{path}::{prefix}{node.name}"
-            is_skipped = class_skipped or _has_skip_decorator(node)
-            if any(first <= ln <= end_line for ln in changed):
-                (selected_skipped if is_skipped else selected).append(selector)
-            elif not is_skipped:
-                control.append(selector)
-    if not selected and selected_skipped:
-        selected = selected_skipped
-    return selected, control
+    """Map added lines in a Python test diff to exact pytest node IDs (selected, control)."""
+    return PytestRunner().extract_test_nodes(path, source_text, patch)
+
+
+def infer_task_mode(
+    *,
+    title: str,
+    labels: list[str] | set[str],
+    body: str = "",
+    added_modules: list[str] | None = None,
+) -> str:
+    """Classify a candidate PR into `bugfix_symptom`, `perf_or_refactor`, or `feature_contract`."""
+    lower_labels = {str(lbl).strip().lower() for lbl in labels}
+    header_text = f"{title} {' '.join(sorted(lower_labels))}"
+    full_text = f"{header_text} {body[:1200]}"
+
+    has_bug_label = bool(lower_labels & {"bug", "bugfix", "regression", "defect"})
+    has_feature_label = bool(lower_labels & {"feature", "enhancement", "new feature"})
+    has_perf_label = bool(lower_labels & {"performance", "perf", "refactor", "refactoring"})
+
+    if added_modules and not has_bug_label and not FIX_SIGNAL.search(header_text):
+        return "feature_contract"
+    if has_bug_label or (
+        FIX_SIGNAL.search(header_text) and not has_feature_label
+    ):
+        return "bugfix_symptom"
+    if has_perf_label or (
+        PERF_REFACTOR_SIGNAL.search(header_text) and not has_feature_label
+    ):
+        return "perf_or_refactor"
+    if STATE_TOPIC.search(header_text) and FIX_SIGNAL.search(full_text):
+        return "bugfix_symptom"
+    return "feature_contract"
 
 
 def extract_problem_description(body: str, *, has_issue: bool) -> str | None:
@@ -259,7 +255,7 @@ def build_proposal(
     config: EngineConfig,
     api_fn: Callable[[str], Any] = github_rest_get,
 ) -> dict[str, Any] | None:
-    """Inspect a candidate PR via GitHub REST API and return a task recipe if qualified."""
+    """Inspect a candidate PR via GitHub REST API and return a multi-language task recipe."""
     repo = profile.repo
     number = int(pr["number"])
     root = f"repos/{repo}"
@@ -278,64 +274,72 @@ def build_proposal(
     if EXCLUDED_SECURITY.search(combined_text):
         return None
 
+    adapter = get_runner(profile.runner)
     files = _list_pr_files(root, number, meta.get("changed_files"), api_fn)
+
+    # Multi-language source matching (respecting primary globs or alt_source_prefixes)
+    candidate_globs = profile.effective_source_globs()
+    source_prefix = profile.source_prefix
     code_entries = [
         f
         for f in files
-        if str(f["filename"]).endswith(".py")
-        and not str(f["filename"]).startswith(
-            ("tests/", "test/", "docs/", "examples/", "scripts/", "benchmarks/")
-        )
-        and "/tests/" not in str(f["filename"])
-        and "/test/" not in str(f["filename"])
+        if profile.is_source_file(str(f["filename"]), allowed_globs=candidate_globs)
     ]
-    code_paths = [str(f["filename"]) for f in code_entries]
-    source_prefix = profile.source_prefix
-    allowed = profile.allowed_prefixes
-    if code_paths and profile.alt_source_prefixes:
+    if not code_entries and profile.alt_source_prefixes:
         for alt in profile.alt_source_prefixes:
-            if all(p.startswith(alt) for p in code_paths):
+            alt_globs = (alt.rstrip("/") + "/**",)
+            alt_entries = [
+                f
+                for f in files
+                if profile.is_source_file(str(f["filename"]), allowed_globs=alt_globs)
+            ]
+            if alt_entries:
+                code_entries = alt_entries
+                candidate_globs = alt_globs
                 source_prefix = alt
-                allowed = (alt,)
                 break
-    if not code_paths or not all(p.startswith(allowed) for p in code_paths):
+
+    # Reject PRs that mix unrelated non-test source files outside the selected globs
+    unscoped_non_test = [
+        f
+        for f in files
+        if not profile.matches_test_path(str(f["filename"]))
+        and profile.is_source_file(str(f["filename"]), allowed_globs=("**",))
+        and f not in code_entries
+    ]
+    if not code_entries or unscoped_non_test:
         return None
+    code_paths = [str(f["filename"]) for f in code_entries]
 
     tests: list[str] = []
-    checks: list[str] = []
-    regressions: list[str] = []
+    f2p_checks: list[str] = []
+    layer1_p2p: list[str] = []
     test_changes = 0
     for f in files:
         path = str(f["filename"])
-        if not path.startswith(profile.test_prefix):
+        if not profile.matches_test_path(path):
             continue
-        if profile.skipped_test_prefixes and path.startswith(profile.skipped_test_prefixes):
-            continue
-        if (
-            not Path(path).name.startswith("test_")
-            or not path.endswith(".py")
-            or f.get("status") == "removed"
-            or "patch" not in f
-        ):
+        if f.get("status") == "removed" or "patch" not in f:
             continue
         raw = _fetch_test_content(root, path, meta, api_fn)
         if not raw.get("content"):
             continue
         decoded = base64.b64decode(raw["content"]).decode("utf-8", errors="replace")
-        selected, controls = extract_pytest_nodes(path, decoded, str(f["patch"]))
+        selected, controls = adapter.extract_test_nodes(path, decoded, str(f["patch"]))
         if selected:
             tests.append(path)
-            checks.extend(selected)
-            regressions.extend(controls[:1])
+            f2p_checks.extend(selected)
+            # Keep ALL non-skipped same-file control tests (Layer 1) instead of controls[:1]
+            layer1_p2p.extend(controls)
             test_changes += int(f.get("changes") or 0)
-    if not checks:
+    if not f2p_checks:
         return None
 
     code_changes = sum(int(f.get("changes") or 0) for f in code_entries)
     passes_code_floor = (
         len(code_paths) >= config.min_code_files and code_changes >= config.min_code_changes
     ) or (len(code_paths) == 1 and code_changes >= config.min_single_file_changes)
-    passes_test_floor = len(checks) >= 2 or test_changes >= config.min_test_changes
+    passes_test_floor = len(f2p_checks) >= 2 or test_changes >= config.min_test_changes
     if not (passes_code_floor and passes_test_floor):
         return None
 
@@ -363,34 +367,64 @@ def build_proposal(
         ]
         all_test_paths = list(dict.fromkeys([*tests, *support]))
 
+    p2p_initial = (
+        list(dict.fromkeys(layer1_p2p))[: config.max_p2p_checks]
+        if config.enable_p2p_regression
+        else []
+    )
+    added_mods = (
+        _infer_added_modules(code_entries, (*profile.python_roots, "src", "python"))
+        if profile.runner == "pytest"
+        else []
+    )
+    labels = [
+        str(lbl["name"])
+        for item in (pr, issue or {})
+        for lbl in (item.get("labels") or {}).get("nodes", [])
+    ]
+    task_mode = infer_task_mode(
+        title=f"{ticket.get('title') or ''} {meta.get('title') or ''}",
+        labels=labels,
+        body=str(ticket.get("body") or meta.get("body") or ""),
+        added_modules=added_mods,
+    )
+
     recipe: dict[str, Any] = {
         "id": f"{repo.split('/')[1]}-{number}",
         "repo": repo,
         "number": number,
         "merge_commit": meta["merge_commit_sha"],
         "instruction": prompt,
-        "source_glob": source_prefix + "**",
+        "runner": profile.runner,
+        "task_mode": task_mode,
+        "source_glob": source_prefix.rstrip("/") + "/**" if source_prefix not in ("", ".") else "**",
+        "source_globs": list(candidate_globs),
+        "excluded_source_globs": list(profile.excluded_source_globs),
+        "build_cmd": list(profile.build_cmd),
+        "test_prefix": profile.test_prefix,
+        "skipped_test_prefixes": list(profile.skipped_test_prefixes),
         "test_paths": all_test_paths,
-        "checks": checks + regressions[:1],
+        "f2p_checks": list(dict.fromkeys(f2p_checks)),
+        "p2p_checks": p2p_initial,
+        "checks": list(dict.fromkeys([*f2p_checks, *p2p_initial])),
         "python_roots": list(profile.python_roots),
         "pytest_args": list(profile.pytest_args),
         "hardware": profile.hardware,
-        "timeout_sec": max(profile.timeout_sec, 240 if len(checks) >= 15 else profile.timeout_sec),
+        "timeout_sec": max(
+            profile.timeout_sec,
+            240 if len(f2p_checks) >= 15 else profile.timeout_sec,
+        ),
         "difficulty": {
             "changed_files": meta.get("changed_files") or len(files),
             "code_files": len(code_paths),
             "code_changes": code_changes,
             "test_changes": test_changes,
-            "checks": len(checks),
+            "checks": len(f2p_checks),
+            "p2p_layer1_checks": len(p2p_initial),
         },
     }
     if issue is not None:
         recipe["issue"] = int(issue["number"])
-
-    added_mods = _infer_added_modules(
-        code_entries,
-        (*profile.python_roots, "src", "python"),
-    )
     if added_mods:
         recipe["required_modules"] = added_mods
     return recipe
@@ -403,6 +437,9 @@ def selector_cache_key(profile: RepoProfile, config: EngineConfig) -> str:
         "min_code_changes": config.min_code_changes,
         "min_single_file_changes": config.min_single_file_changes,
         "min_test_changes": config.min_test_changes,
+        "enable_p2p_regression": config.enable_p2p_regression,
+        "max_p2p_checks": config.max_p2p_checks,
+        "selector_schema_version": 2,
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")

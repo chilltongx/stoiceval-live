@@ -29,15 +29,27 @@ def render_markdown_report(report: dict[str, Any], out_dir: Path) -> str:
     ]
     if models:
         parts += [
-            "| Solver | Pass Rate |",
-            "|---|---:|",
+            "| Solver | Strict Resolve@1 | Avg Gated Fix Rate |",
+            "|---|---:|---:|",
         ]
         for model in models:
             passed = sum(
                 (row.get("models") or {}).get(model, {}).get("verdict") == "pass"
                 for row in paired
             )
-            parts.append(f"| `{model}` | {passed}/{len(paired)} |")
+            fix_rates = [
+                float(
+                    (row.get("models") or {})
+                    .get(model, {})
+                    .get(
+                        "gated_fix_rate",
+                        1.0 if (row.get("models") or {}).get(model, {}).get("verdict") == "pass" else 0.0,
+                    )
+                )
+                for row in paired
+            ]
+            avg_fix = (sum(fix_rates) / len(fix_rates)) if fix_rates else 0.0
+            parts.append(f"| `{model}` | {passed}/{len(paired)} | {avg_fix:.2%} |")
         parts += [
             "",
             "| Task | Review | " + " | ".join(f"`{m}`" for m in models) + " |",
@@ -48,12 +60,16 @@ def render_markdown_report(report: dict[str, Any], out_dir: Path) -> str:
             grade_cells = []
             for model in models:
                 info = (row.get("models") or {}).get(model, {})
-                verdict = info.get("verdict", "unknown")
+                verdict = str(info.get("verdict", "unknown"))
+                fix_rate = info.get("gated_fix_rate")
+                label = verdict
+                if verdict == "fail" and isinstance(fix_rate, (int, float)) and fix_rate > 0:
+                    label = f"fail (fix={fix_rate:.2f})"
                 attempt = info.get("attempt")
                 if attempt and (Path(attempt) / "grade.log").is_file():
-                    grade_cells.append(link(verdict, Path(attempt) / "grade.log"))
+                    grade_cells.append(link(label, Path(attempt) / "grade.log"))
                 else:
-                    grade_cells.append(verdict)
+                    grade_cells.append(label)
             parts.append(
                 f"| `{row['id']}` | {review_cell} | " + " | ".join(grade_cells) + " |"
             )

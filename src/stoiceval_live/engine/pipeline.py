@@ -1,13 +1,14 @@
-"""End-to-end Live-PR authoring, adversarial supervision, freeze, and blind eval pipeline."""
+"""End-to-end Live-PR authoring, dual-track calibration, 4-gate supervision, and blind eval pipeline."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import tempfile
 import time
-from typing import Any, Callable
+from typing import Any
 
 from stoiceval_live.adapters.llm import (
     ReadOnlyWorkspaceProbe,
@@ -24,7 +25,13 @@ from stoiceval_live.package.packager import (
     materialize_recipe,
     unpack_blind_workspace,
 )
-from stoiceval_live.runtime.verifier import LocalPytestVerifier, VerifierBackend
+from stoiceval_live.runtime.scorer import compute_stratified_score
+from stoiceval_live.runtime.verifier import (
+    LocalPytestVerifier,
+    VerifierBackend,
+    resolve_scoped_checks,
+)
+from stoiceval_live.select.regression import CoverageReverseIndex
 from stoiceval_live.select.selector import nominate_from_queue
 from stoiceval_live.supervision.gates import (
     arbitrate_trials,
@@ -38,6 +45,7 @@ from stoiceval_live.utils import (
     UTC,
     atomic_write_json,
     atomic_write_text,
+    copy_task_tree,
     file_lock,
     freeze_task,
     sha256_file,
@@ -70,15 +78,43 @@ def _normalize_baseline_verdict(evidence: dict[str, Any], baseline_log: Path) ->
     ):
         text = baseline_log.read_text(encoding="utf-8", errors="replace")
         lines = text.splitlines()
-        has_real_fail = any(ln.startswith(("FAILED ", "SUBFAILED")) for ln in lines)
-        has_missing_import = "ImportError:" in text or "ModuleNotFoundError:" in text
+        has_real_fail = any(ln.startswith(("FAILED ", "SUBFAILED", "--- FAIL:")) for ln in lines)
+        has_missing_import = (
+            "ImportError:" in text
+            or "ModuleNotFoundError:" in text
+            or "NotImplementedError:" in text
+        )
         if has_real_fail or has_missing_import:
             evidence["baseline"]["verdict"] = "fail"
             evidence["baseline"]["baseline_normalized_from_infra"] = True
 
 
+def _materialize_pruned_source(
+    source_dir: Path,
+    dest_dir: Path,
+    *,
+    f2p_checks: list[str],
+    kept_p2p: list[str],
+    pruned_count: int,
+) -> Path:
+    if dest_dir.exists():
+        return dest_dir
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest_dir.parent) as td:
+        stage = Path(td) / "task"
+        copy_task_tree(source_dir, stage)
+        meta = json.loads((stage / "source.json").read_text(encoding="utf-8"))
+        meta["f2p_checks"] = list(f2p_checks)
+        meta["p2p_checks"] = list(kept_p2p)
+        meta["checks"] = list(dict.fromkeys([*f2p_checks, *kept_p2p]))
+        meta["p2p_pruned_count"] = pruned_count
+        atomic_write_json(stage / "source.json", meta)
+        stage.rename(dest_dir)
+    return dest_dir
+
+
 class LiveEvalPipeline:
-    """Orchestrates live-PR discovery, authoring, 4-gate adversarial supervision, and blind eval."""
+    """Orchestrates live-PR discovery, dual-track calibration, authoring, 4-gate supervision, and eval."""
 
     def __init__(
         self,
@@ -89,18 +125,30 @@ class LiveEvalPipeline:
         probe_provider: WorkspaceProbeProvider | None = None,
         solvers: list[SolverAdapter] | None = None,
         memory_store: PitfallMemoryStore | None = None,
+        coverage_index: CoverageReverseIndex | None = None,
     ) -> None:
         self.config = config
         self.llm = llm
         self.verifier: VerifierBackend = verifier or LocalPytestVerifier()
-        self.probe_provider: WorkspaceProbeProvider = probe_provider or ReadOnlyWorkspaceProbe(llm)
+        self.probe_provider: WorkspaceProbeProvider = probe_provider or ReadOnlyWorkspaceProbe(
+            llm,
+            max_files=config.probe_max_files,
+            max_file_chars=config.probe_max_file_chars,
+            max_greps=config.probe_max_greps,
+        )
         self.solvers = list(solvers or [])
         self.memory_store = memory_store
+        if coverage_index is not None:
+            self.coverage_index: CoverageReverseIndex | None = coverage_index
+        elif config.coverage_index_path:
+            self.coverage_index = CoverageReverseIndex(Path(config.coverage_index_path))
+        else:
+            self.coverage_index = None
 
     def pre_calibrate(
         self, source_dir: Path, work_root: Path, source_key: str
     ) -> dict[str, Any]:
-        """Zero-token cached upstream calibration (baseline=fail, gold=pass) before authoring."""
+        """Zero-token cached dual-track calibration (F2P fail->pass + P2P pass->pass self-pruning)."""
         cache_dir = work_root / "pre-calibration" / source_dir.name / source_key
         cache_dir.mkdir(parents=True, exist_ok=True)
         passed_file = cache_dir / "passed.json"
@@ -109,24 +157,41 @@ class LiveEvalPipeline:
         with file_lock(cache_dir / "lock"):
             if passed_file.is_file():
                 cached = json.loads(passed_file.read_text(encoding="utf-8"))
-                if all(
+                log_keys = [
+                    k
+                    for k in ("baseline", "gold", "baseline_p2p", "gold_p2p")
+                    if k in cached and isinstance(cached[k], dict)
+                ]
+                if log_keys and all(
                     (cache_dir / f"{k}.log").is_file()
-                    and sha256_file(cache_dir / f"{k}.log") == row.get("log_sha256")
-                    for k, row in cached.items()
+                    and sha256_file(cache_dir / f"{k}.log") == cached[k].get("log_sha256")
+                    for k in log_keys
                 ):
                     return cached
             if failed_file.is_file():
                 old = json.loads(failed_file.read_text(encoding="utf-8"))
-                if old and all(r.get("verdict") in {"fail", "pass"} for r in old.values()):
+                if (
+                    old
+                    and isinstance(old.get("baseline"), dict)
+                    and isinstance(old.get("gold"), dict)
+                    and old["baseline"].get("verdict") in {"fail", "pass"}
+                    and old["gold"].get("verdict") in {"fail", "pass"}
+                ):
                     raise CalibrationFailure(
                         f"baseline={old['baseline']['summary']}; gold={old['gold']['summary']}",
                         record=str(failed_file),
                     )
 
-            evidence = {
-                "baseline": self.verifier.grade(source_dir, None, cache_dir / "baseline.log").to_dict(),
+            meta = json.loads((source_dir / "source.json").read_text(encoding="utf-8"))
+            _all, f2p_checks, p2p_checks = resolve_scoped_checks(meta, scope="all")
+            f2p_scope = "f2p" if p2p_checks else "all"
+
+            evidence: dict[str, Any] = {
+                "baseline": self.verifier.grade(
+                    source_dir, None, cache_dir / "baseline.log", scope=f2p_scope
+                ).to_dict(),
                 "gold": self.verifier.grade(
-                    source_dir, source_dir / "reference.patch", cache_dir / "gold.log"
+                    source_dir, source_dir / "reference.patch", cache_dir / "gold.log", scope=f2p_scope
                 ).to_dict(),
             }
             _normalize_baseline_verdict(evidence, cache_dir / "baseline.log")
@@ -135,38 +200,107 @@ class LiveEvalPipeline:
                 or evidence["gold"]["verdict"] != "pass"
             ):
                 atomic_write_json(failed_file, evidence)
-                if any(stage["verdict"] == "infra_error" for stage in evidence.values()):
+                if any(
+                    evidence[k]["verdict"] == "infra_error" for k in ("baseline", "gold")
+                ):
                     raise RuntimeError(f"Calibration environment failure; inspect {failed_file}")
                 raise CalibrationFailure(
                     f"baseline={evidence['baseline']['summary']}; gold={evidence['gold']['summary']}",
                     record=str(failed_file),
                 )
+
+            # Dual-track P2P self-pruning: keep ONLY candidate P2P checks that pass on BOTH baseline and gold
+            if p2p_checks:
+                base_p2p = self.verifier.grade(
+                    source_dir, None, cache_dir / "baseline_p2p.log", scope="p2p"
+                )
+                gold_p2p = self.verifier.grade(
+                    source_dir, source_dir / "reference.patch", cache_dir / "gold_p2p.log", scope="p2p"
+                )
+                evidence["baseline_p2p"] = base_p2p.to_dict()
+                evidence["gold_p2p"] = gold_p2p.to_dict()
+
+                kept_p2p = [
+                    chk
+                    for chk in p2p_checks
+                    if base_p2p.check_outcomes.get(chk) == "pass"
+                    and gold_p2p.check_outcomes.get(chk) == "pass"
+                ]
+                kept_set = set(kept_p2p)
+                pruned_details = [
+                    {
+                        "check": chk,
+                        "baseline": base_p2p.check_outcomes.get(chk, "missing"),
+                        "gold": gold_p2p.check_outcomes.get(chk, "missing"),
+                    }
+                    for chk in p2p_checks
+                    if chk not in kept_set
+                ]
+                evidence["p2p_pruning"] = {
+                    "candidates": len(p2p_checks),
+                    "kept": len(kept_p2p),
+                    "pruned": len(pruned_details),
+                    "kept_checks": kept_p2p,
+                    "pruned_details": pruned_details[:50],
+                }
+                if kept_p2p != p2p_checks:
+                    pruned_dir = _materialize_pruned_source(
+                        source_dir,
+                        cache_dir / "pruned-source" / source_dir.name,
+                        f2p_checks=f2p_checks,
+                        kept_p2p=kept_p2p,
+                        pruned_count=len(pruned_details),
+                    )
+                    evidence["calibrated_source_dir"] = str(pruned_dir)
+
             atomic_write_json(passed_file, evidence)
             return evidence
 
     def calibrate_task(self, task_dir: Path, version_dir: Path) -> dict[str, Any]:
-        """Run baseline, gold, optional authored mutant, and independent Red-Team verification."""
+        """Run dual-track baseline, gold, optional mutant, and independent Red-Team verification."""
         cal_file = version_dir / "calibration.json"
         fail_file = version_dir / "failed-calibration.json"
 
+        meta = json.loads((task_dir / "source.json").read_text(encoding="utf-8"))
+        _all, _f2p, p2p_checks = resolve_scoped_checks(meta, scope="all")
+
         if not cal_file.exists():
+            base_scope = "f2p" if p2p_checks else "all"
             evidence: dict[str, Any] = {
-                "baseline": self.verifier.grade(task_dir, None, version_dir / "baseline.log").to_dict(),
+                "baseline": self.verifier.grade(
+                    task_dir, None, version_dir / "baseline.log", scope=base_scope
+                ).to_dict(),
                 "gold": self.verifier.grade(
-                    task_dir, task_dir / "reference.patch", version_dir / "gold.log"
+                    task_dir, task_dir / "reference.patch", version_dir / "gold.log", scope="all"
                 ).to_dict(),
             }
-            if (task_dir / "mutant.patch").is_file():
-                mut = self.verifier.grade(
-                    task_dir, task_dir / "mutant.patch", version_dir / "mutant.log"
+            if p2p_checks:
+                evidence["baseline_p2p"] = self.verifier.grade(
+                    task_dir, None, version_dir / "baseline_p2p.log", scope="p2p"
                 ).to_dict()
-                mut_lines = (version_dir / "mutant.log").read_text(
-                    encoding="utf-8", errors="replace"
-                ).splitlines()
-                if mut["verdict"] == "fail" and not any(
-                    ln.startswith(("FAILED ", "SUBFAILED", "FAIL:")) for ln in mut_lines
-                ):
-                    mut["verdict"] = "infra_error"
+
+            if (task_dir / "mutant.patch").is_file():
+                mut_scope = "f2p" if p2p_checks else "all"
+                mut = self.verifier.grade(
+                    task_dir, task_dir / "mutant.patch", version_dir / "mutant.log", scope=mut_scope
+                ).to_dict()
+                if mut["verdict"] == "pass" and p2p_checks:
+                    mut_p2p = self.verifier.grade(
+                        task_dir, task_dir / "mutant.patch", version_dir / "mutant_p2p.log", scope="p2p"
+                    ).to_dict()
+                    mut["p2p_verdict"] = mut_p2p["verdict"]
+                    if mut_p2p["verdict"] == "fail":
+                        mut["verdict"] = "fail"
+                        mut["caught_by"] = "p2p"
+                elif mut["verdict"] == "fail":
+                    mut_lines = (version_dir / "mutant.log").read_text(
+                        encoding="utf-8", errors="replace"
+                    ).splitlines()
+                    if not any(
+                        ln.startswith(("FAILED ", "SUBFAILED", "FAIL:", "--- FAIL:"))
+                        for ln in mut_lines
+                    ):
+                        mut["verdict"] = "infra_error"
                 mut["patch"] = (task_dir / "mutant.patch").read_text(encoding="utf-8")
                 if (task_dir / "author.json").is_file():
                     mut["counterexample"] = json.loads(
@@ -178,19 +312,23 @@ class LiveEvalPipeline:
             mutant_bad = "mutant" in evidence and evidence["mutant"]["verdict"] != "fail"
             if mutant_bad and not self.config.strict_mutant:
                 evidence["mutant"]["advisory_warning"] = True
+            p2p_base_bad = (
+                "baseline_p2p" in evidence and evidence["baseline_p2p"]["verdict"] != "pass"
+            )
 
             if (
                 (self.config.strict_mutant and mutant_bad)
                 or evidence["baseline"]["verdict"] != "fail"
                 or evidence["gold"]["verdict"] != "pass"
+                or p2p_base_bad
             ):
                 atomic_write_json(fail_file, evidence)
-                stages = (
-                    evidence.values()
-                    if self.config.strict_mutant
-                    else (evidence["baseline"], evidence["gold"])
-                )
-                if any(s["verdict"] == "infra_error" for s in stages):
+                checked_stages = [evidence["baseline"], evidence["gold"]]
+                if "baseline_p2p" in evidence:
+                    checked_stages.append(evidence["baseline_p2p"])
+                if self.config.strict_mutant and "mutant" in evidence:
+                    checked_stages.append(evidence["mutant"])
+                if any(s["verdict"] == "infra_error" for s in checked_stages):
                     raise RuntimeError(f"Calibration environment failure; inspect {fail_file}")
                 raise CalibrationFailure(
                     f"baseline={evidence['baseline']['summary']}; gold={evidence['gold']['summary']}",
@@ -199,7 +337,7 @@ class LiveEvalPipeline:
             atomic_write_json(cal_file, evidence)
 
         evidence = json.loads(cal_file.read_text(encoding="utf-8"))
-        for name in ("baseline", "gold", "mutant"):
+        for name in ("baseline", "gold", "baseline_p2p", "mutant"):
             if name not in evidence:
                 continue
             log_file = version_dir / f"{name}.log"
@@ -223,6 +361,7 @@ class LiveEvalPipeline:
                     "description",
                     "verdict",
                     "weak_verifier",
+                    "caught_by",
                     "patch_sha256",
                     "log_sha256",
                 )
@@ -276,12 +415,30 @@ class LiveEvalPipeline:
                 "attempt": str(attempt_dir),
             }
         graded = self.verifier.grade(
-            release_dir, attempt.patch_path, attempt_dir / "grade.log"
+            release_dir, attempt.patch_path, attempt_dir / "grade.log", scope="all"
+        )
+        release_meta = json.loads((release_dir / "source.json").read_text(encoding="utf-8"))
+        strat = compute_stratified_score(graded, release_meta)
+        verdict = (
+            "infra_error"
+            if graded.verdict == "infra_error"
+            else ("pass" if strat.strict_resolve == 1 else "fail")
         )
         return {
             "model": solver.name,
-            "verdict": graded.verdict,
+            "verdict": verdict,
             "summary": graded.summary,
+            "strict_resolve": strat.strict_resolve,
+            "gated_fix_rate": strat.gated_fix_rate,
+            "raw_fix_rate": strat.raw_fix_rate,
+            "soft_score": strat.soft_score,
+            "p2p_pass_rate": strat.p2p_pass_rate,
+            "f2p_passed": strat.f2p_passed,
+            "f2p_failed": max(0, strat.f2p_total - strat.f2p_passed),
+            "p2p_passed": strat.p2p_passed,
+            "p2p_failed": max(0, strat.p2p_total - strat.p2p_passed),
+            "needs_arbitration": strat.needs_arbitration,
+            "stratified": strat.to_dict(),
             "timed_out": attempt.timed_out,
             "solver_seconds": attempt.seconds,
             "grade_seconds": graded.seconds,
@@ -305,7 +462,10 @@ class LiveEvalPipeline:
 
         source_key = task_fingerprint(source_dir, verifier_salt=self.verifier.identity)
         if self.config.enable_precalibrate:
-            self.pre_calibrate(source_dir, work_root, source_key)
+            pre_ev = self.pre_calibrate(source_dir, work_root, source_key)
+            if pre_ev.get("calibrated_source_dir"):
+                source_dir = Path(pre_ev["calibrated_source_dir"])
+                source_key = task_fingerprint(source_dir, verifier_salt=self.verifier.identity)
 
         current_source = source_dir
         previous_draft: dict[str, Any] | None = None
@@ -353,7 +513,13 @@ class LiveEvalPipeline:
                         )
                         review_evidence["blind_probe"] = {
                             k: probe[k]
-                            for k in ("entry_points", "expected_behaviors", "ambiguities", "confidence")
+                            for k in (
+                                "entry_points",
+                                "expected_behaviors",
+                                "contract_ambiguities",
+                                "localization_effort",
+                                "confidence",
+                            )
                         }
                     decision = review_task(
                         task_dir,
@@ -365,6 +531,7 @@ class LiveEvalPipeline:
                     _, expected_hashes = build_review_inputs(task_dir, review_evidence)
                     if decision.get("inputs_sha256") != expected_hashes:
                         raise ValueError("Review input checksum mismatch")
+                    task_meta = json.loads((task_dir / "source.json").read_text(encoding="utf-8"))
                     validate_review_decision(
                         {
                             k: decision[k]
@@ -372,6 +539,11 @@ class LiveEvalPipeline:
                         },
                         review_evidence,
                         reference_patch=(task_dir / "reference.patch").read_text(encoding="utf-8"),
+                        task_mode=str(task_meta.get("task_mode") or "feature_contract"),
+                        source_paths=list(task_meta.get("source_paths") or []),
+                        tests_patch=(task_dir / "tests.patch").read_text(encoding="utf-8"),
+                        runner=str(task_meta.get("runner") or "pytest"),
+                        enable_anti_overhinting=self.config.enable_anti_overhinting,
                     )
                     last_decision = decision
                     last_record_path = rec_path
@@ -441,10 +613,13 @@ class LiveEvalPipeline:
                 if release_id != task_ident:
                     raise ValueError("Frozen release fingerprint mismatch")
 
-                repo_name = json.loads((release_dir / "source.json").read_text(encoding="utf-8"))["repo"]
+                release_meta = json.loads((release_dir / "source.json").read_text(encoding="utf-8"))
+                repo_name = release_meta["repo"]
                 approved_record = {
                     "id": source_dir.name,
                     "repo": repo_name,
+                    "runner": release_meta.get("runner", "pytest"),
+                    "task_mode": release_meta.get("task_mode", "feature_contract"),
                     "status": "approved",
                     "version": release_id,
                     "release": str(release_dir),
@@ -476,6 +651,8 @@ class LiveEvalPipeline:
                 out: dict[str, Any] = {
                     "id": source_dir.name,
                     "repo": repo_name,
+                    "runner": release_meta.get("runner", "pytest"),
+                    "task_mode": release_meta.get("task_mode", "feature_contract"),
                     "status": "evaluated" if all_graded else "infra_error",
                     "version": release_id,
                     "release": str(release_dir),
@@ -525,6 +702,12 @@ class LiveEvalPipeline:
         """Scan repositories, nominate PRs, materialize packages, and run the full pipeline."""
         out_dir.mkdir(parents=True, exist_ok=True)
         db = connect_queue(state_dir)
+        cov_index = self.coverage_index
+        if cov_index is None:
+            default_cov_db = state_dir / "coverage-index.sqlite3"
+            if default_cov_db.is_file():
+                cov_index = CoverageReverseIndex(default_cov_db)
+
         now = datetime.now(UTC).replace(microsecond=0)
         since = now - timedelta(days=bootstrap_days)
         consumer = str(out_dir.resolve())
@@ -557,6 +740,7 @@ class LiveEvalPipeline:
                             config=self.config,
                             db=db,
                             window=window,
+                            coverage_index=cov_index,
                             api_fn=api_fn,
                         )
                         res = self.process_task(pkg, out_dir, prepare_only=prepare_only)

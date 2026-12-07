@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
+import http.client
 import json
 import os
 from pathlib import Path
 import re
+import ssl
 import time
-from typing import Any, Callable, Protocol
+from typing import Any, Protocol
 import urllib.error
 import urllib.request
 
@@ -85,7 +88,7 @@ class OpenAICompatibleProvider:
         api_key: str | None = None,
         api_base: str | None = None,
         extra_headers: dict[str, str] | None = None,
-        max_retries: int = 3,
+        max_retries: int = 5,
     ) -> None:
         self.api_key = api_key or os.environ.get("STOICEVAL_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
         base = api_base or os.environ.get("STOICEVAL_API_BASE") or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
@@ -118,12 +121,12 @@ class OpenAICompatibleProvider:
                     raise RuntimeError(f"LLM HTTP {exc.code}: {err_body}") from exc
                 if attempt + 1 >= self.max_retries:
                     raise RuntimeError(f"LLM HTTP {exc.code}: {err_body}") from exc
-                time.sleep(min(2.0**attempt, 8.0))
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                time.sleep(min(2.0**attempt, 16.0))
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ssl.SSLError) as exc:
                 last_exc = exc
                 if attempt + 1 >= self.max_retries:
                     raise RuntimeError(f"LLM request failed: {exc}") from exc
-                time.sleep(min(2.0**attempt, 8.0))
+                time.sleep(min(2.0**attempt, 16.0))
         raise RuntimeError(f"LLM request failed: {last_exc}")
 
     def structured_turn(
@@ -136,10 +139,16 @@ class OpenAICompatibleProvider:
         effort: str = "high",
         timeout_sec: int = 240,
     ) -> TurnResult:
+        schema_hint = (
+            instructions
+            + "\n\nReturn ONLY a single valid JSON object strictly conforming to this JSON Schema "
+            "(use the exact property names, enum values, and types):\n"
+            + json.dumps(output_schema, ensure_ascii=False)
+        )
         payload: dict[str, Any] = {
             "model": model,
             "messages": [
-                {"role": "system", "content": instructions},
+                {"role": "system", "content": schema_hint},
                 {"role": "user", "content": prompt},
             ],
             "response_format": {
@@ -156,12 +165,6 @@ class OpenAICompatibleProvider:
         except RuntimeError as exc:
             # Fallback to json_object mode for providers that do not support json_schema strict mode
             if "400" in str(exc) or "json_schema" in str(exc).lower():
-                schema_hint = (
-                    instructions
-                    + "\n\nReturn ONLY a valid JSON object strictly conforming to this JSON Schema:\n"
-                    + json.dumps(output_schema, ensure_ascii=False)
-                )
-                payload["messages"][0]["content"] = schema_hint
                 payload["response_format"] = {"type": "json_object"}
                 resp = self._post_chat(payload, timeout_sec)
             else:
@@ -229,10 +232,18 @@ class ReadOnlyWorkspaceProbe:
          and produces the final blind contract verdict.
     """
 
-    def __init__(self, llm: StructuredLLMProvider, *, max_files: int = 8, max_file_chars: int = 8000) -> None:
+    def __init__(
+        self,
+        llm: StructuredLLMProvider,
+        *,
+        max_files: int = 16,
+        max_file_chars: int = 16000,
+        max_greps: int = 6,
+    ) -> None:
         self.llm = llm
         self.max_files = max_files
         self.max_file_chars = max_file_chars
+        self.max_greps = max_greps
 
     def inspect_workspace(
         self,
@@ -245,7 +256,7 @@ class ReadOnlyWorkspaceProbe:
         effort: str = "high",
         timeout_sec: int = 300,
     ) -> TurnResult:
-        file_tree = _list_repo_files(repo_root, limit=300)
+        file_tree = _list_repo_files(repo_root, limit=500)
         plan_schema = {
             "type": "object",
             "additionalProperties": False,
@@ -259,7 +270,10 @@ class ReadOnlyWorkspaceProbe:
             {
                 "instruction": instruction,
                 "repository_files": file_tree,
-                "request": "Select up to 8 baseline files to read and up to 3 regex patterns to grep.",
+                "request": (
+                    f"Select up to {self.max_files} baseline files to read and "
+                    f"up to {self.max_greps} regex patterns to grep."
+                ),
             },
             ensure_ascii=False,
         )
@@ -288,9 +302,9 @@ class ReadOnlyWorkspaceProbe:
                 inspected_actions.append({"action": "read_file", "path": str(rel), "exit_code": 1})
 
         grep_results: dict[str, list[str]] = {}
-        for pat in (plan_turn.data.get("grep_patterns") or [])[:3]:
+        for pat in (plan_turn.data.get("grep_patterns") or [])[: self.max_greps]:
             try:
-                hits = _grep_repo(repo_root, str(pat), max_hits=30)
+                hits = _grep_repo(repo_root, str(pat), max_hits=50)
                 grep_results[str(pat)] = hits
                 inspected_actions.append({"action": "grep", "pattern": str(pat), "hits": len(hits), "exit_code": 0})
             except re.error:
@@ -299,7 +313,7 @@ class ReadOnlyWorkspaceProbe:
         final_prompt = json.dumps(
             {
                 "instruction": instruction,
-                "repository_files": file_tree[:120],
+                "repository_files": file_tree[:250],
                 "inspected_baseline_files": files_read,
                 "grep_hits": grep_results,
             },

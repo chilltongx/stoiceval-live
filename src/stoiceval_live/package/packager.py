@@ -1,7 +1,8 @@
-"""Immutable task packaging, blind workspace export, amendments, and Harbor export."""
+"""Immutable task packaging, 3-layer P2P enrichment, blind export, and Harbor export."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import gzip
 import hashlib
 import json
@@ -11,14 +12,20 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
-from typing import Any, Callable
+from typing import Any
 
 from stoiceval_live.config import EngineConfig
+from stoiceval_live.runtime.runners import get_runner
+from stoiceval_live.select.regression import (
+    CoverageReverseIndex,
+    select_p2p_candidates,
+)
 from stoiceval_live.utils import (
     atomic_write_json,
     copy_task_tree,
     sha256_file,
     task_fingerprint,
+    unpack_blind_workspace,
 )
 from stoiceval_live.watch.github import github_rest_get
 
@@ -75,15 +82,58 @@ def build_task_package(task_dir: Path, git_repo: Path) -> Path:
     return task_dir
 
 
-def unpack_blind_workspace(task_dir: Path, destination: Path) -> Path:
-    """Unpack ONLY base.tar.gz + instruction.md (as TASK.md). Zero private eval files."""
-    destination.mkdir(parents=True, exist_ok=False)
-    subprocess.run(
-        ["tar", "-xzf", str(task_dir / "base.tar.gz"), "-C", str(destination)],
-        check=True,
-    )
-    shutil.copyfile(task_dir / "instruction.md", destination / "TASK.md")
-    return destination
+def enrich_task_p2p_checks(
+    task_dir: Path,
+    *,
+    config: EngineConfig,
+    coverage_index: CoverageReverseIndex | None = None,
+    baseline_root: Path | None = None,
+) -> dict[str, Any]:
+    """Run the 3-layer P2P regression funnel over a packaged task and update `source.json`."""
+    meta = json.loads((task_dir / "source.json").read_text(encoding="utf-8"))
+    if not config.enable_p2p_regression:
+        return {"skipped": True}
+    ref_patch = (task_dir / "reference.patch").read_text(encoding="utf-8", errors="replace")
+    f2p_checks = list(meta.get("f2p_checks") or meta.get("checks") or [])
+    layer1_controls = list(meta.get("p2p_checks") or [])
+    runner = str(meta.get("runner") or "pytest")
+    test_prefix = str(meta.get("test_prefix") or "tests/")
+    python_roots = tuple(meta.get("python_roots") or (meta.get("python_root", "."),))
+    skipped_prefixes = tuple(meta.get("skipped_test_prefixes") or ())
+
+    def _run_with_root(root_path: Path) -> tuple[list[str], dict[str, Any]]:
+        return select_p2p_candidates(
+            repo=str(meta.get("repo") or ""),
+            repo_root=root_path,
+            source_paths=list(meta.get("source_paths") or []),
+            reference_patch=ref_patch,
+            f2p_checks=f2p_checks,
+            layer1_controls=layer1_controls,
+            test_prefix=test_prefix,
+            runner=runner,
+            python_roots=python_roots,
+            skipped_test_prefixes=skipped_prefixes,
+            coverage_index=coverage_index,
+            enable_static=config.enable_static_p2p,
+            enable_coverage=config.enable_coverage_p2p,
+            max_p2p_checks=config.max_p2p_checks,
+            max_p2p_files=config.max_p2p_files,
+        )
+
+    if baseline_root is not None:
+        p2p_checks, report = _run_with_root(baseline_root)
+    else:
+        with tempfile.TemporaryDirectory(prefix="stoiceval-p2p-scan-") as td:
+            unpacked = Path(td) / "repo"
+            unpack_blind_workspace(task_dir, unpacked)
+            p2p_checks, report = _run_with_root(unpacked)
+
+    meta["f2p_checks"] = f2p_checks
+    meta["p2p_checks"] = p2p_checks
+    meta["checks"] = list(dict.fromkeys([*f2p_checks, *p2p_checks]))
+    meta["p2p_selection"] = report
+    atomic_write_json(task_dir / "source.json", meta)
+    return report
 
 
 def materialize_recipe(
@@ -93,6 +143,7 @@ def materialize_recipe(
     config: EngineConfig,
     db: sqlite3.Connection | None = None,
     window: dict[str, Any] | None = None,
+    coverage_index: CoverageReverseIndex | None = None,
     api_fn: Callable[[str], Any] = github_rest_get,
 ) -> Path:
     """Fetch a PR merge commit from GitHub and materialize a content-addressed task package."""
@@ -101,6 +152,7 @@ def materialize_recipe(
     commit = str(recipe["merge_commit"])
     if repo not in config.repo_profiles or not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("Unsupported repository or invalid 40-char merge commit SHA")
+    profile = config.repo_profiles[repo]
 
     merged_at_expected: str | None = None
     if db is not None and window is not None:
@@ -127,14 +179,26 @@ def materialize_recipe(
         if rev.exists():
             return rev
         rev.parent.mkdir(parents=True, exist_ok=True)
-        prev_core = {k: v for k, v in previous.items() if k not in {"checks", "instruction"}}
-        next_core = {k: v for k, v in recipe.items() if k not in {"checks", "instruction"}}
+        prev_core = {
+            k: v
+            for k, v in previous.items()
+            if k not in {"checks", "f2p_checks", "p2p_checks", "instruction"}
+        }
+        next_core = {
+            k: v
+            for k, v in recipe.items()
+            if k not in {"checks", "f2p_checks", "p2p_checks", "instruction"}
+        }
         if prev_core == next_core:
             with tempfile.TemporaryDirectory(dir=rev.parent) as td:
                 stage = Path(td) / "task"
                 copy_task_tree(dest, stage)
                 meta = json.loads((stage / "source.json").read_text(encoding="utf-8"))
                 meta["checks"] = recipe["checks"]
+                if "f2p_checks" in recipe:
+                    meta["f2p_checks"] = recipe["f2p_checks"]
+                if "p2p_checks" in recipe:
+                    meta["p2p_checks"] = recipe["p2p_checks"]
                 (stage / "instruction.md").write_text(
                     recipe["instruction"].rstrip() + "\n", encoding="utf-8"
                 )
@@ -171,27 +235,41 @@ def materialize_recipe(
         )
         base = git("rev-parse", f"{commit}^1")
         changed_files = git("diff", "--name-only", base, commit).splitlines()
-        src_prefix = str(recipe["source_glob"]).removesuffix("**")
+        recipe_globs = tuple(
+            recipe.get("source_globs")
+            or (str(recipe.get("source_glob") or "**"),)
+        )
         implementation = [
-            p for p in changed_files if p.startswith(src_prefix) and p.endswith(".py")
+            p
+            for p in changed_files
+            if p not in set(recipe.get("test_paths") or ())
+            and profile.is_source_file(p, allowed_globs=recipe_globs)
         ]
         if (
             not implementation
             or not recipe["test_paths"]
-            or not all(
-                p in changed_files and (p.startswith(("tests/", "test/")) or "/tests/" in p)
-                for p in recipe["test_paths"]
-            )
+            or not all(p in changed_files for p in recipe["test_paths"])
         ):
             raise ValueError("Recipe must include changed implementation and regression test files")
 
+        f2p_checks = list(recipe.get("f2p_checks") or recipe.get("checks") or [])
+        p2p_initial = list(recipe.get("p2p_checks") or [])
         meta: dict[str, Any] = {
             k: v
             for k, v in recipe.items()
             if k
             in (
                 "checks",
+                "f2p_checks",
+                "p2p_checks",
+                "runner",
+                "task_mode",
                 "source_glob",
+                "source_globs",
+                "excluded_source_globs",
+                "build_cmd",
+                "test_prefix",
+                "skipped_test_prefixes",
                 "python_root",
                 "python_roots",
                 "pytest_args",
@@ -209,6 +287,19 @@ def materialize_recipe(
             merge_commit=commit,
             base_commit=base,
             source_paths=implementation,
+            runner=recipe.get("runner") or profile.runner,
+            source_globs=list(recipe_globs),
+            excluded_source_globs=list(
+                recipe.get("excluded_source_globs") or profile.excluded_source_globs
+            ),
+            build_cmd=list(recipe.get("build_cmd") or profile.build_cmd),
+            test_prefix=str(recipe.get("test_prefix") or profile.test_prefix),
+            skipped_test_prefixes=list(
+                recipe.get("skipped_test_prefixes") or profile.skipped_test_prefixes
+            ),
+            f2p_checks=f2p_checks,
+            p2p_checks=p2p_initial,
+            checks=list(dict.fromkeys([*f2p_checks, *p2p_initial])),
             hardware=recipe.get("hardware") or "cpu",
             timeout_sec=int(recipe.get("timeout_sec", 180)),
         )
@@ -218,6 +309,17 @@ def materialize_recipe(
             str(recipe["instruction"]).rstrip() + "\n", encoding="utf-8"
         )
         build_task_package(stage, checkout)
+
+        # Populate Layer 2 (static reverse-import) + Layer 3 (coverage reverse index) P2P candidates
+        if config.enable_p2p_regression:
+            git("checkout", "-q", base)
+            enrich_task_p2p_checks(
+                stage,
+                config=config,
+                coverage_index=coverage_index,
+                baseline_root=checkout,
+            )
+
         stage.rename(dest)
     return dest
 
@@ -261,7 +363,9 @@ def amend_checks(source: Path, amendments_dir: Path, root: Path) -> Path:
             meta["checks"] = json.loads(checks_json.read_text(encoding="utf-8"))
         if instruction.is_file():
             shutil.copyfile(instruction, task / "instruction.md")
-        meta["checks"].append(test_rel)
+        meta.setdefault("checks", []).append(test_rel)
+        if "f2p_checks" in meta:
+            meta["f2p_checks"].append(test_rel)
         meta["stoiceval_added_checks"] = [
             {"path": test_rel, "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest()}
         ]
@@ -314,17 +418,9 @@ def export_harbor_task(task_dir: Path, destination: Path) -> Path:
     shutil.copyfile(task_dir / "tests.patch", tests_dir / "tests.patch")
     shutil.copyfile(task_dir / "source.json", tests_dir / "source.json")
     shutil.copyfile(task_dir / "reference.patch", sol_dir / "reference.patch")
-    checks_joined = " ".join(meta.get("checks") or [])
-    pytest_args = " ".join(meta.get("pytest_args") or [])
-    roots = ":".join(meta.get("python_roots") or [meta.get("python_root", ".")])
-    test_sh = f"""#!/usr/bin/env bash
-set -euo pipefail
-git apply /tests/tests.patch
-export PYTHONPATH="{roots}"
-export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
-export PYTEST_ADDOPTS=""
-python -m pytest -q {pytest_args} {checks_joined}
-"""
+    checks = list(meta.get("checks") or [])
+    adapter = get_runner(meta.get("runner", "pytest"))
+    test_sh = adapter.build_harbor_test_script(meta, checks)
     test_sh_path = tests_dir / "test.sh"
     test_sh_path.write_text(test_sh, encoding="utf-8")
     test_sh_path.chmod(0o755)
@@ -333,6 +429,8 @@ python -m pytest -q {pytest_args} {checks_joined}
         {
             "id": task_dir.name,
             "repo": meta.get("repo"),
+            "runner": meta.get("runner", "pytest"),
+            "task_mode": meta.get("task_mode", "feature_contract"),
             "base_commit": meta.get("base_commit"),
             "timeout_sec": meta.get("timeout_sec", 180),
             "hardware": meta.get("hardware", "cpu"),

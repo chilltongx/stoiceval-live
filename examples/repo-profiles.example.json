@@ -2,8 +2,10 @@
   "repositories": [
     {
       "repo": "pallets/click",
+      "runner": "pytest",
       "source_prefix": "src/click/",
       "allowed_prefixes": ["src/click/"],
+      "source_globs": ["src/click/**"],
       "test_prefix": "tests/",
       "python_roots": ["src", "."],
       "pytest_args": [],
@@ -11,14 +13,36 @@
       "timeout_sec": 180
     },
     {
-      "repo": "your-org/your-python-repo",
-      "source_prefix": "src/your_pkg/",
-      "allowed_prefixes": ["src/your_pkg/"],
-      "test_prefix": "tests/",
-      "python_roots": ["src", "."],
-      "pytest_args": ["-o", "addopts="],
+      "repo": "pola-rs/polars",
+      "runner": "pytest",
+      "source_prefix": "py-polars/src/polars/",
+      "allowed_prefixes": ["py-polars/src/polars/", "crates/"],
+      "source_globs": ["py-polars/src/polars/**", "crates/**"],
+      "build_cmd": ["maturin", "develop", "--offline"],
+      "test_prefix": "py-polars/tests/",
+      "python_roots": ["py-polars/src", "."],
       "include_support_files": true,
-      "docker_image": "your-registry/your-repo-test:py312",
+      "docker_image": "your-registry/polars-test:latest",
+      "timeout_sec": 300
+    },
+    {
+      "repo": "astral-sh/ruff",
+      "runner": "cargo-nextest",
+      "source_prefix": "crates/",
+      "allowed_prefixes": ["crates/"],
+      "source_globs": ["crates/**"],
+      "test_prefix": "crates/",
+      "docker_image": "your-registry/ruff-test:latest",
+      "timeout_sec": 300
+    },
+    {
+      "repo": "your-org/your-ts-repo",
+      "runner": "vitest",
+      "source_prefix": "src/",
+      "allowed_prefixes": ["src/"],
+      "source_globs": ["src/**"],
+      "test_prefix": "tests/",
+      "docker_image": "node:22-slim",
       "timeout_sec": 240
     }
   ]

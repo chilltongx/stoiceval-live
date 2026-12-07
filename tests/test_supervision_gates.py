@@ -1,14 +1,17 @@
-"""Tests for the 4 adversarial supervision gates and deterministic invariants."""
+"""Tests for the 4 adversarial supervision gates, anti-overhinting, and multi-language invariants."""
 
 from __future__ import annotations
 
 import pytest
 
+from stoiceval_live.select.selector import infer_task_mode
 from stoiceval_live.supervision.gates import (
+    BLIND_PROBE_SCHEMA,
     check_instruction_leakage,
     check_rework_drift,
     compact_test_patch_for_review,
     count_meaningful_pytest_tests,
+    count_meaningful_tests,
     extract_baseline_excerpt,
     extract_target_symbols,
     validate_arbitration_verdict,
@@ -34,6 +37,91 @@ def test_instruction_leakage_blocks_url_verbatim_code_and_private_symbols() -> N
 
     clean_spec = "Ensure exponential retry backoff is capped at 30 seconds on repeated transient errors."
     assert check_instruction_leakage(clean_spec, ref_patch) == []
+
+
+def test_anti_localization_leakage_in_bugfix_symptom_mode() -> None:
+    ref_patch = """diff --git a/pkg/internal_scheduler.py b/pkg/internal_scheduler.py
+--- a/pkg/internal_scheduler.py
++++ b/pkg/internal_scheduler.py
+@@ -10,4 +10,6 @@ def dispatch_pending_queue(self, items):
+-    return items[0]
++    if not items:
++        return None
++    return items[0]
+"""
+    tests_patch = """diff --git a/tests/test_client.py b/tests/test_client.py
+--- a/tests/test_client.py
++++ b/tests/test_client.py
+@@ -1,2 +1,5 @@
++from pkg import Client
++def test_empty_batch():
++    assert Client().submit([]) is None
+"""
+    # Leaking internal file path and internal modified function not referenced by tests must be blocked
+    spoiled_spec = (
+        "In `pkg/internal_scheduler.py`, fix `dispatch_pending_queue` so `Client().submit([])` returns None."
+    )
+    violations = check_instruction_leakage(
+        spoiled_spec,
+        ref_patch,
+        task_mode="bugfix_symptom",
+        source_paths=["pkg/internal_scheduler.py"],
+        tests_patch=tests_patch,
+    )
+    assert any("internal source path" in v for v in violations)
+    assert any("modified internal symbol" in v for v in violations)
+
+    # Pure symptom spec referencing only the top-level public entry point passes cleanly
+    symptom_spec = (
+        "Calling `Client().submit([])` currently crashes with IndexError instead of returning `None`."
+    )
+    assert (
+        check_instruction_leakage(
+            symptom_spec,
+            ref_patch,
+            task_mode="bugfix_symptom",
+            source_paths=["pkg/internal_scheduler.py"],
+            tests_patch=tests_patch,
+        )
+        == []
+    )
+
+    # Reviewer revised_instruction must also be guarded against over-hinting
+    decision = {
+        "decision": "revise",
+        "findings": ["Clarify return value"],
+        "improvements": ["Mention None return"],
+        "revised_instruction": spoiled_spec,
+    }
+    with pytest.raises(ValueError, match="over-hinting"):
+        validate_review_decision(
+            decision,
+            {"baseline": {"verdict": "fail"}, "gold": {"verdict": "pass"}},
+            reference_patch=ref_patch,
+            task_mode="bugfix_symptom",
+            source_paths=["pkg/internal_scheduler.py"],
+            tests_patch=tests_patch,
+        )
+
+
+def test_task_mode_classification_and_blind_probe_schema() -> None:
+    assert infer_task_mode(title="Fix race condition during stream drain", labels=["bug"]) == "bugfix_symptom"
+    assert infer_task_mode(title="Optimize parser allocations for large SQL", labels=["performance"]) == "perf_or_refactor"
+    assert (
+        infer_task_mode(
+            title="Add streaming retry policy",
+            labels=["enhancement"],
+            added_modules=["pkg.retry_policy"],
+        )
+        == "feature_contract"
+    )
+    assert set(BLIND_PROBE_SCHEMA["required"]) == {
+        "entry_points",
+        "expected_behaviors",
+        "contract_ambiguities",
+        "localization_effort",
+        "confidence",
+    }
 
 
 def test_rework_anti_drift_blocks_trivial_asserts_and_protected_checks() -> None:
@@ -70,6 +158,21 @@ def test_real_contract():
         source_meta={},
     )
     assert ok == []
+
+
+def test_multilang_meaningful_test_counting() -> None:
+    rust_trivial = "#[test]\nfn test_nop() { assert!(true); }\n"
+    rust_real = "#[test]\nfn test_sum() { assert_eq!(add(2, 3), 5); }\n"
+    assert count_meaningful_tests(rust_trivial, runner="cargo-nextest") == (0, None)
+    assert count_meaningful_tests(rust_real, runner="cargo-nextest") == (1, None)
+
+    go_real = 'func TestSum(t *testing.T) { if add(2, 3) != 5 { t.Fatalf("bad") } }\n'
+    assert count_meaningful_tests(go_real, runner="go-test") == (1, None)
+
+    ts_trivial = "it('fake', () => { expect(true).toBe(true); });\n"
+    ts_real = "it('real', () => { expect(add(2, 3)).toBe(5); });\n"
+    assert count_meaningful_tests(ts_trivial, runner="vitest") == (0, None)
+    assert count_meaningful_tests(ts_real, runner="vitest") == (1, None)
 
 
 def test_reviewer_cannot_accept_weak_verifier() -> None:

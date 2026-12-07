@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stoiceval-live"
-version = "0.1.0"
-description = "Self-verifying live GitHub PR benchmark engine with adversarial multi-agent quality gates"
+version = "0.2.0"
+description = "Self-verifying live GitHub PR, feature-stripping, and maintainer code-review benchmark engine with multi-agent quality gates"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -17,9 +17,13 @@ keywords = [
   "coding-agent",
   "benchmark",
   "swe-bench",
+  "code-review",
+  "feature-stripping",
   "github-pr",
+  "multi-agent",
   "adversarial-verification",
   "red-teaming",
+  "hitl",
 ]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -58,3 +62,6 @@ addopts = "-q"
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

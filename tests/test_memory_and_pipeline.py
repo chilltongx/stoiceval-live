@@ -171,13 +171,22 @@ def test_end_to_end_pipeline_with_all_four_gates_and_exports(tmp_path: Path) -> 
         if req == {"files_to_read", "grep_patterns"}:
             return {"files_to_read": ["src/calc/__init__.py"], "grep_patterns": ["clamp_rate"]}
         # Blind Spec-Probe verdict turn
-        if req == {"entry_points", "expected_behaviors", "ambiguities", "confidence"}:
+        if req == {
+            "entry_points",
+            "expected_behaviors",
+            "contract_ambiguities",
+            "localization_effort",
+            "confidence",
+        }:
             payload = json.loads(prompt)
             has_nan_clause = "NaN" in payload["instruction"]
             return {
                 "entry_points": ["calc.clamp_rate(value: float, max_rate: float = 10.0) -> float"],
                 "expected_behaviors": ["Clamp values > max_rate to max_rate"],
-                "ambiguities": [] if has_nan_clause else ["Behavior on NaN inputs is unspecified"],
+                "contract_ambiguities": (
+                    [] if has_nan_clause else ["Behavior on NaN inputs is unspecified"]
+                ),
+                "localization_effort": ["Inspect clamp_rate implementation in calc package"],
                 "confidence": "high" if has_nan_clause else "medium",
             }
         # Reviewer turn: first revise to clarify NaN based on Blind Probe, then accept

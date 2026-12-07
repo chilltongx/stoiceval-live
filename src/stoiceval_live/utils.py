@@ -128,6 +128,17 @@ def copy_task_tree(src: Path, dst: Path) -> Path:
     return Path(dst)
 
 
+def unpack_blind_workspace(task_dir: Path, destination: Path) -> Path:
+    """Unpack ONLY base.tar.gz + instruction.md (as TASK.md). Zero private eval files."""
+    destination.mkdir(parents=True, exist_ok=False)
+    subprocess.run(
+        ["tar", "-xzf", str(task_dir / "base.tar.gz"), "-C", str(destination)],
+        check=True,
+    )
+    shutil.copyfile(task_dir / "instruction.md", destination / "TASK.md")
+    return destination
+
+
 def freeze_task(
     source: Path,
     destination: Path,

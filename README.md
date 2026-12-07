@@ -1,6 +1,6 @@
 # StoicEval Live (`stoiceval-live`)
 
-**A self-verifying, live GitHub PR benchmark engine with adversarial multi-agent quality gates.**
+**A self-verifying, multi-track GitHub PR & Maintainer Code Review benchmark engine with adversarial multi-agent quality gates.**
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -11,22 +11,27 @@
 
 ## Why StoicEval Live?
 
-Continuously harvesting newly merged GitHub PRs solves **data contamination**, but raw PR scraping introduces a second, equally destructive failure mode: **noisy benchmarks**—underspecified issue descriptions, tests coupled to undeclared private internals, weak test suites vulnerable to reward hacking, and silent judge bugs that poison model leaderboards.
+Continuously harvesting newly merged GitHub PRs solves **data contamination**, but raw PR scraping introduces a second, equally destructive failure mode: **noisy benchmarks**—underspecified issue descriptions, tests coupled to undeclared private internals, weak test suites vulnerable to reward hacking, noisy PR review labels, and silent judge bugs that poison model leaderboards.
 
-**StoicEval Live** turns live GitHub PR streams into **audited, immutable, contamination-free coding agent tasks** through an automated **4-Gate Adversarial Supervision Pipeline** and a **zero-token closed-loop pitfall memory**—with zero mandatory third-party Python dependencies in the core package.
+**StoicEval Live v0.2** turns live GitHub PR streams into **audited, immutable, contamination-free coding & code-review agent tasks** across three evaluation tracks—with **zero mandatory third-party Python runtime dependencies** in the core package:
+
+1. **Track 1 — Live-PR Coding Benchmark**: Continuous PR ingestion, multi-language test runners (`pytest`, `cargo-nextest`, `go-test`, `vitest`), 3-layer P2P regression defense, 4-gate adversarial supervision, and 4-layer stratified scoring.
+2. **Track 1b — Backward Feature Stripping (`strip/`)**: Synthesizes hard multi-file end-to-end tasks directly from repository `HEAD` using zero-dependency `sys.monitoring` / `sys.settrace` execution tracing to strip F2P-exclusive AST units into clean stubs.
+3. **Track 2 — Maintainer PR Review Benchmark (`review-*`)**: 4-class PR snapshot mining (`merge_ready`, `request_changes`, `reject`, `reverted`), history-carved blind packaging, pre-freeze latent-defect probing (`review-probe`), executable PoC verification (local CPU & configurable remote WSL2 GPU), `after-fix` pair discrimination, and Single-Agent vs Multi-Agent paired bootstrap comparison (`review-compare`).
 
 ### How It Compares
 
-| Capability | Static Benchmarks (SWE-bench) | Live Scrapers (SWE-bench-Live / SWE-rebench / SWE-Factory) | **StoicEval Live** |
+| Capability | Static Benchmarks (SWE-bench) | Live Scrapers (SWE-bench-Live / SWE-rebench) | **StoicEval Live v0.2** |
 | :--- | :---: | :---: | :---: |
 | Continuous live PR ingestion (overlap cursor + 1k bisection) | No | Yes | **Yes** |
-| Pre-authoring zero-token fail2pass calibration | Manual | Yes | **Yes** |
-| **Gate 1 — Blind Spec-Probe** (breaks reviewer hindsight bias) | No | No | **Yes** |
-| **Gate 2 — Independent Red-Team Verifier** (`weak_verifier` / reward-hack test) | No | No | **Yes** |
-| **Gate 3 — Deterministic Anti-Drift & Anti-Leakage Gate** (AST test-dilution check) | No | No | **Yes** |
-| **Gate 4 — Anonymized Trial-Disagreement Arbitrator** (`JUDGE_BUG` / `SPEC_AMBIGUITY` triage) | No | No | **Yes** |
-| Zero-token closed-loop authoring pitfall memory (BM25 + same-PR guard) | No | No | **Yes** |
-| Single-machine continuous daemon + Harbor export | No | Partial | **Yes** |
+| Multi-language runners (`pytest`, `cargo-nextest`, `go-test`, `vitest`) | No | Partial | **Yes** |
+| 3-layer P2P regression funnel + SQLite coverage reverse index | No | No | **Yes** |
+| Backward Feature Stripping from `HEAD` (`sys.monitoring` / `settrace`) | No | No | **Yes** |
+| **4 Adversarial Supervision Gates** (Blind Probe, Red-Team, AST Anti-Drift, Arbitrator) | No | No | **Yes** |
+| **Maintainer PR Review Track** (4-class mining, blind pack, PoC sandbox, `review-probe`) | No | No | **Yes** |
+| **Unified Multi-Agent Finder+Voter Panel** + FIPA-ACL Protocol + HITL | No | No | **Yes** |
+| Zero-token closed-loop pitfall memory (Bilingual BM25 + same-PR guard) | No | No | **Yes** |
+| Single-machine continuous daemon + Blind / Harbor export | No | Partial | **Yes** |
 
 ---
 
@@ -34,54 +39,66 @@ Continuously harvesting newly merged GitHub PRs solves **data contamination**, b
 
 ```mermaid
 flowchart TB
-    GH["GitHub Merged PR Stream"] --> Watch["Watch & Queue<br/>(GraphQL 1k Bisection + SQLite WAL)"]
-    Watch --> Select["AST Selector<br/>(Difficulty Floor + Pytest Node Map)"]
-    Select --> Pkg["Immutable Task Packager<br/>(base.tar.gz + reference.patch + tests.patch)"]
-    Pkg --> PreCal["Zero-Token Pre-Calibration<br/>(baseline=FAIL, gold=PASS)"]
+    GH["GitHub PR Stream"] --> Watch["Watch & Queue (GraphQL 1k Bisection + SQLite WAL)"]
+    Watch --> Select["AST Selector + 3-Layer P2P Regression Funnel"]
+    Select --> Pkg["Multi-Language Immutable Packager"]
 
-    Mem[("Pitfall Memory<br/>(Bilingual BM25, same-PR guarded)")] -.-> Author
-    PreCal --> Author["Task Author + Mutant Synthesis<br/>(Public Contract + Partial-Fix Mutant)"]
-    Author --> Drift["Gate 3: Deterministic Guard<br/>(Anti-Leakage + AST Anti-Drift)"]
-    Drift --> Cal["Calibration + Gate 2: Red-Team Verifier<br/>(Detects weak_verifier / reward hacking)"]
-    Cal --> Probe["Gate 1: Blind Spec-Probe<br/>(Read-only base repo + spec ONLY)"]
-    Probe --> Review["Independent Reviewer<br/>(accept / revise / reject)"]
-    Review -- "revise spec / rework" --> Author
+    HEAD["Repo HEAD"] --> Trace["Zero-Dep Tracer (sys.monitoring / settrace)"]
+    Trace --> Strip["Backward Feature Stripper (AST Units -> Stubs)"]
+    Strip --> Pkg
+
+    Pkg --> PreCal["Zero-Token Pre-Calibration (baseline=FAIL, gold=PASS)"]
+    Mem[("Pitfall Memory (Bilingual BM25, Same-PR Guarded)")] -.-> Author
+    PreCal --> Author["Task Author + Mutant Synthesis"]
+    Author --> Drift["Gate 3: Deterministic Anti-Drift & Anti-Leakage"]
+    Drift --> Cal["Calibration + Gate 2: Red-Team Verifier"]
+    Cal --> Probe["Gate 1: Blind Spec-Probe"]
+    Probe --> Review["Independent Reviewer / Multi-Agent Panel"]
+    Review -- "revise / rework" --> Author
     Review -- "distill pitfalls" -.-> Mem
+    Review -- "accept" --> Freeze["Content-Addressed Frozen Release (SHA-256)"]
+    Freeze --> Trials["Paired Blind Trials + 4-Layer Stratified Scorer"]
+    Trials --> Arb["Gate 4: Anonymized Trial Arbitrator"]
 
-    Review -- "accept" --> Freeze["Content-Addressed Frozen Release<br/>(SHA-256 Verified)"]
-    Freeze --> Export["Blind Workspace / Harbor Export"]
-    Freeze --> Trials["Paired Blind Trials<br/>(Isolated base repo + TASK.md only)"]
-    Trials --> Arb["Gate 4: Anonymized Trial Arbitrator<br/>(MODEL_FAILURE / JUDGE_BUG / SPEC_AMBIGUITY)"]
-    Arb -- "audit lessons" -.-> Mem
-    Arb --> Report["Score-Eligible Report & index.json"]
+    GH --> RMine["Track 2: 4-Class PR Review Miner + Anchor Severity"]
+    RMine --> RPack["History-Carved Blind Packager + Fix-Pairs"]
+    RPack --> RSup["review-supervise + review-probe + review-smoke"]
+    RSup --> REval["Blind Review Eval (Codex / Multi-Agent Finder+Voter)"]
+    REval --> RGrade["v3 Grader + PoC Sandbox (Local / WSL2 GPU)"]
+    RGrade --> RCmp["review-arbitrate + review-compare (Bootstrap CI)"]
+
+    Panel["Unified Multi-Agent Panel (quick / standard / deep)"] -.-> Review
+    Panel -.-> RSup
+    Panel -.-> REval
+    Proto["FIPA-ACL Protocol Bus + HITL Checkpoints"] -.-> Panel
 ```
 
 ---
 
-## The 4 Adversarial Supervision Gates
+## Core Subsystems
 
-1. **Gate 1 — Blind Spec-Probe (`supervision/gates.py:blind_spec_probe`)**
-   - A read-only agent inspects **only** `instruction.md` and the unpacked baseline snapshot (`base.tar.gz`)—never `tests.patch` or `reference.patch`.
-   - Breaks reviewer hindsight ("god-mode") bias by surfacing missing public signatures, exception types, default values, and canonical output formats before a task is frozen.
+### 1. Track 1 — Adversarial 4-Gate Live-PR Pipeline
+- **Gate 1 — Blind Spec-Probe (`supervision/gates.py:blind_spec_probe`)**: Read-only agent inspects only `instruction.md` and `base.tar.gz` to catch missing public signatures, exception types, defaults, and canonical formats before freezing.
+- **Gate 2 — Independent Red-Team Verifier (`supervision/gates.py:redteam_mutant`)**: Attempts a `reward_hack`, `hardcode`, or `partial_fix` against `tests.patch`. If it passes, `weak_verifier=True` blocks acceptance until black-box assertions are strengthened.
+- **Gate 3 — Deterministic Anti-Drift & Anti-Leakage (`supervision/gates.py:check_rework_drift`)**: Pure AST/regex checks blocking upstream PR links, verbatim `reference.patch` lines, undeclared private symbols, and test assertion dilution.
+- **Gate 4 — Anonymized Trial-Disagreement Arbitrator (`supervision/gates.py:arbitrate_trials`)**: Blinds paired solver identities into hashed `A`/`B` slots and triages disagreements into `MODEL_FAILURE`, `JUDGE_BUG`, `SPEC_AMBIGUITY`, or `HARNESS_OR_ENV`.
+- **3-Layer P2P Regression Funnel (`select/regression.py`)**: Combines static AST import discovery, a persistent SQLite coverage reverse index (`index-coverage`), and zero-token pre-calibration auto-pruning.
+- **4-Layer Stratified Scorer (`runtime/scorer.py`)**: Integrity Gate -> 100% P2P Gate -> Tier-weighted F2P Fix Rate (`core_contract`, `edge_error`, `integration_e2e`, `non_functional`) alongside binary `Strict Resolve@1` -> Automatic arbitration trigger on high-FixRate non-passing attempts.
 
-2. **Gate 2 — Independent Red-Team Verifier (`supervision/gates.py:redteam_mutant`)**
-   - Sees `instruction.md`, symbol-centered baseline excerpts, and `tests.patch`—never `reference.patch`.
-   - Actively attempts a `reward_hack`, `hardcode`, or `partial_fix` edit. If the exploit passes the offline verifier, `weak_verifier=True` is raised and the reviewer is hard-blocked from accepting the task until black-box assertions are strengthened.
+### 2. Track 1b — Backward Feature Stripping (`strip/stripper.py`)
+- Traces F2P vs P2P line execution on `HEAD` using stdlib `sys.monitoring` (Python 3.12+) with `sys.settrace` fallback.
+- Identifies F2P-exclusive AST units with zero P2P overlap, stubs public entry points with `NotImplementedError`, removes unreferenced internal helpers, detects white-box test coupling, and scans for residual clue leakage (`strip-feature`, `strip-recent`).
 
-3. **Gate 3 — Deterministic Anti-Drift & Anti-Leakage Gate (`supervision/gates.py:check_rework_drift`)**
-   - Pure deterministic Python/AST checks with zero LLM trust assumptions:
-     - Blocks upstream GitHub PR/commit URLs, verbatim long lines from `reference.patch`, and newly introduced private symbols (`_helper_name`).
-     - Enforces protected amendment checks (`stoiceval_added_checks`).
-     - Counts **meaningful** pytest assertions via AST (rejecting trivial `assert True` / `assert 1 == 1` stubs) so rework rounds cannot dilute test coverage when dropping overfitted upstream tests.
+### 3. Track 2 — Maintainer PR Review Benchmark (`review-*`)
+- **4-Class Mining & Severity Pre-Grading (`select/review_miner.py`, `select/anchor_severity.py`)**: Extracts `merge_ready`, `request_changes`, `reject`, and `reverted` snapshots with deterministic anchor severity classification (`defect`, `nit`, `test_coverage`, `policy`, `preference`, `question`).
+- **Blind Packaging & Fix-Pairs (`package/review_packager.py`)**: Carves history at `snapshot_ts`, strips `.git`, `@mentions`, and GitHub PR/issue URLs, and builds `after-fix` counterparts (`review-pack-pairs`).
+- **Pre-Freeze Curation & Latent-Defect Probe (`supervision/review_gates.py`, `supervision/review_probe.py`)**: Filters label noise (`review-supervise`), runs CPU environment smoke checks (`review-smoke`), and quarantines `merge_ready` tasks with PoC-verified latent bugs (`review-probe`).
+- **v3 Grading, PoC Verification & Comparison (`runtime/review_grader.py`, `engine/review_compare.py`)**: Executes PoC patches locally or over SSH via `WSL2GpuRunner`, supports zero-token offline `review-reverify`, and computes paired bootstrap 95% CIs and `after-fix` pair discrimination rates (`review-compare`).
 
-4. **Gate 4 — Anonymized Trial-Disagreement Arbitrator (`supervision/gates.py:arbitrate_trials`)**
-   - Triggered automatically when paired solvers disagree (`pass`/`fail`) or all fail on a frozen release.
-   - Blinds solver identities into hashed `A`/`B` slots and scrubs temp paths and model names from patches and logs.
-   - Classifies root cause under strict invariants:
-     - `MODEL_FAILURE` → `score_eligible=True`, `recommended_action="freeze"`
-     - `JUDGE_BUG` → `score_eligible=False`, `recommended_action="rework_judge"`
-     - `SPEC_AMBIGUITY` → `score_eligible=False`, `recommended_action="rework_spec"`
-     - `HARNESS_OR_ENV` → `score_eligible=False`, `recommended_action="infra_retry"`
+### 4. Unified Multi-Agent Panel, Protocol Bus & HITL
+- **Risk-Tiered Multi-Agent Panel (`supervision/multi_agent.py`)**: Routes tasks to `quick`, `standard`, or `deep` tiers; runs parallel specialized `FinderLens` agents, deduplicates findings, applies independent `Voter` quorum denoising, and supports `--token-efficient` security-lens gating and hunk-scoped slicing.
+- **FIPA-ACL Protocol & Blind Isolation (`supervision/protocol.py`)**: Enforces SHA-256 envelope checksums, blocks forbidden ground-truth keys from reaching blind agents, records JSONL traces, and exports Mermaid sequence diagrams (`review-trace`).
+- **Human-in-the-Loop (`supervision/hitl.py`)**: Supports `cli` interactive sign-off, `checkpoint` pause/resume (`review-resume`), and automatic feedback distillation into `PitfallMemoryStore`.
 
 ---
 
@@ -97,17 +114,23 @@ cd stoiceval-live
 pip install -e ".[dev]"
 ```
 
-### 2. Run the Offline End-to-End Demo (No API Key Needed)
+### 2. Run the Offline End-to-End Demos (No API Key Needed)
 
-Experience the entire pipeline—git PR packaging, zero-token pre-calibration, authoring + mutant synthesis, Red-Team check, Blind Spec-Probe triggering a spec revision, immutable freeze, paired blind trials, and anonymized disagreement arbitration—in ~2 seconds locally:
+Run the full Track 1 Live-PR pipeline (packaging, pre-calibration, authoring + mutant synthesis, Red-Team, Blind Spec-Probe revision, freeze, paired blind trials, and anonymized arbitration):
 
 ```bash
 python examples/demo_offline_pipeline.py
 ```
 
-### 3. Run Against Live GitHub Repositories
+Run the Track 2 Multi-Agent PR Review, FIPA-ACL protocol trace, HITL checkpoint pause/resume, and Single-vs-Multi comparison demo:
 
-Configure any OpenAI-compatible LLM provider (OpenAI, OpenRouter, DeepSeek, Gemini OpenAI-compat, vLLM, etc.) and GitHub auth (`gh auth login` or `GITHUB_TOKEN`):
+```bash
+python examples/demo_multi_agent_homework.py
+```
+
+### 3. Configure Live LLM & GitHub Access
+
+Configure any OpenAI-compatible provider and GitHub auth (`gh auth login` or `GITHUB_TOKEN`):
 
 ```bash
 cp .env.example .env
@@ -116,20 +139,22 @@ export STOICEVAL_API_BASE="https://api.openai.com/v1"
 export STOICEVAL_MODEL="gpt-4.1"
 ```
 
-Run a single cycle (scan → nominate → author → 4-gate supervise → freeze):
+### 4. Track 1 & Track 1b Commands
 
 ```bash
+# Scan PRs and build Layer-3 coverage reverse index
+stoiceval-live scan --repo pallets/click --state .stoiceval/state
+stoiceval-live index-coverage --repo pallets/click --checkout /path/to/click --state .stoiceval/state
+
+# Run one full Live-PR cycle (with optional risk-tiered multi-agent supervision)
 stoiceval-live cycle \
   --repo pallets/click \
   --state .stoiceval/state \
   --out .stoiceval/out \
-  --per-repo 1 \
+  --multi-agent-review \
   --prepare-only
-```
 
-Or run paired blind evaluations with any coding agent CLI (`{workspace}` and `{task_file}` are injected per isolated attempt):
-
-```bash
+# Paired blind trials in network-disabled Docker
 stoiceval-live cycle \
   --repo pallets/click \
   --state .stoiceval/state \
@@ -138,38 +163,50 @@ stoiceval-live cycle \
   --profiles examples/repo-profiles.example.json \
   --solver "agent-a=my-agent-a --cwd {workspace} --prompt-file {task_file}" \
   --solver "agent-b=my-agent-b --cwd {workspace} --prompt-file {task_file}"
-```
 
-Continuously follow repositories as a lightweight daemon:
-
-```bash
-stoiceval-live follow \
+# Synthesize hard tasks via Backward Feature Stripping from HEAD
+stoiceval-live strip-feature \
   --repo pallets/click \
-  --repo encode/httpx \
-  --interval 900 \
-  --state .stoiceval/state \
-  --out .stoiceval/out
-```
+  --checkout /path/to/click \
+  --task-id click-strip-demo \
+  --f2p tests/test_formatting.py \
+  --out .stoiceval/stripped \
+  --verify
 
-Export an approved, checksum-verified release as a clean blind workspace or Harbor task:
-
-```bash
+# Export approved releases as blind workspace or Harbor task
 stoiceval-live export-blind .stoiceval/out/index.json click-3021 /tmp/click-3021-blind
 stoiceval-live export-harbor .stoiceval/out/tasks/click-3021/<fingerprint>/release /tmp/click-3021-harbor
+```
+
+### 5. Track 2 (Maintainer PR Review) Commands
+
+```bash
+# Mine, blind-pack, smoke-test, supervise, and probe
+stoiceval-live review-mine --repo pytest-dev/pytest --repo astral-sh/ruff --per-repo 10 --out .stoiceval/review-candidates.json
+stoiceval-live review-pack --candidates .stoiceval/review-candidates.json --out .stoiceval/review-packages
+stoiceval-live review-smoke --packages .stoiceval/review-packages --out .stoiceval/review-smoke.json
+stoiceval-live review-supervise --packages .stoiceval/review-packages --multi-agent --apply-revisions --out .stoiceval/review-supervision.json
+stoiceval-live review-probe --packages .stoiceval/review-packages --approved-from .stoiceval/review-supervision.json --model gpt-4.1 --out .stoiceval/review-probe.json
+
+# Evaluate (single Codex CLI or multi-agent Finder+Voter panel) and compare
+stoiceval-live review-eval --packages .stoiceval/review-packages --mode multi-agent --model gpt-4.1 --token-efficient --trace-dir .stoiceval/traces --out .stoiceval/eval-multi.json
+stoiceval-live review-compare --run-both --packages .stoiceval/review-packages --model gpt-4.1 --out-dir .stoiceval/compare
+
+# Offline zero-token PoC re-verification, protocol trace Mermaid export, and HITL resume
+stoiceval-live review-reverify --packages .stoiceval/review-packages --report .stoiceval/eval-multi.json --out .stoiceval/reverify.json
+stoiceval-live review-trace --trace .stoiceval/traces/<task>.messages.jsonl --mermaid-out .stoiceval/traces/sequence.md
+stoiceval-live review-resume --checkpoint .stoiceval/hitl-checkpoints/<task>.json --action confirm_blocking
 ```
 
 ---
 
 ## Pluggable Interfaces
 
-- **LLM Backend (`StructuredLLMProvider`)**: Built-in `OpenAICompatibleProvider` (pure `urllib`, supports strict `json_schema` with automatic `json_object` fallback) and `CallableLLMProvider` for custom SDKs/tests.
-- **Blind Probe Backend (`WorkspaceProbeProvider`)**: Built-in `ReadOnlyWorkspaceProbe` strictly confines file reads and grep to the unpacked baseline snapshot.
-- **Verifier Backend (`VerifierBackend`)**:
-  - `LocalPytestVerifier` — fast isolated temp-dir execution with source-glob patch restriction, `required_export`/`required_modules` probes, and JUnit XML zero-skip / zero-error validation.
-  - `DockerPytestVerifier` — identical protocol inside `--network=none` containers.
-- **Solver Adapter (`SolverAdapter`)**: Wrap any external coding-agent CLI via `CommandSolverAdapter`, or plug in Python agents via `FunctionSolverAdapter`.
-- **Repository Profiles**: Built-in profiles for popular Python repositories plus custom JSON loading via `--profiles` (see [examples/repo-profiles.example.json](examples/repo-profiles.example.json)).
-- **Bilingual Prompting**: Set `STOICEVAL_LANG=en` (default) or `STOICEVAL_LANG=zh`.
+- **Multi-Language Test Runners (`RunnerAdapter`)**: Built-in `PytestRunner`, `CargoNextestRunner`, `GoTestRunner`, and `VitestRunner` with unified JUnit XML parsing and AST/regex static gates.
+- **LLM & Probe Backends (`StructuredLLMProvider`, `WorkspaceProbeProvider`)**: Built-in `OpenAICompatibleProvider` (pure `urllib`, `json_schema` with `json_object` fallback), `CallableLLMProvider`, and `ReadOnlyWorkspaceProbe`.
+- **Verifiers & Remote GPU (`VerifierBackend`, `WSL2GpuRunner`)**: `LocalPytestVerifier`, `--network=none` `DockerPytestVerifier`, and SSH-configurable `WSL2GpuRunner` (`STOICEVAL_GPU_SSH_TARGET`).
+- **Solvers & HITL (`SolverAdapter`, `HitlHandler`)**: `CommandSolverAdapter`, `FunctionSolverAdapter`, `CliInteractiveHitlHandler`, `CheckpointHitlHandler`, `AutoApproveHitlHandler`, and `ScriptedHitlHandler`.
+- **Repository Profiles**: Built-in profiles for 13 Python, Rust, and mixed-language repositories plus custom JSON loading via `--profiles` (see [examples/repo-profiles.example.json](examples/repo-profiles.example.json)).
 
 ---
 

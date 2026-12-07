@@ -25,3 +25,5 @@ jobs:
         run: pytest
       - name: Run offline end-to-end demo
         run: python examples/demo_offline_pipeline.py
+      - name: Run offline multi-agent review demo
+        run: python examples/demo_multi_agent_homework.py
