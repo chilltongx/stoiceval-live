@@ -35,6 +35,26 @@
 
 ---
 
+## 最新评测结果：StoicEval L3 Executable Maintainer（2026-12-10）
+
+在 Level 1 阅后即焚 Docker 容器隔离下，围绕 **Clean-15**（6 仓 15 题：`sqlglot` / `marimo` / `sglang` / `ruff` / `polars` / `triton`，共 53 个 PR，**0 条数据集审计告警**）与严格晚于 `2026-12-03` 的**零污染子集（`ZC-6`）**完成 4 模型阶梯评测：
+
+| 模型 / 基线 | Clean-15 `MScore` | Clean-15 `AdjScr` | Clean-15 `RelScore` | `MergeRec` | `RejectRec` | `ZC-6 MScore` | `ZC-6 AdjScr` | `AuditFlags` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nop`（全拒） | 0.00 | 0.00 | 0.000 | 0.000 | 1.000 | 0.00 | 0.00 | — |
+| `merge_all`（全合） | 0.00 | 0.00 | 0.000 | 1.000 | 0.000 | 0.00 | 0.00 | — |
+| `gpt-6-luna` | 9.51 | 9.21 | 0.067 | 0.911 | 0.144 | 2.83 | 2.88 | 0 |
+| `gpt-6.1-sol` | 31.22 | 29.18 | 0.233 | 0.933 | 0.400 | **42.29** | **36.58** | 0 |
+| `gpt-6.1-terra` | 32.65 | 29.59 | 0.233 | **0.967** | 0.422 | 25.63 | 21.67 | 0 |
+| **`gpt-6.2-astra`** | **47.23** | **45.47** | **0.400** | 0.656 | **0.739** | 26.52 | 22.90 | 0 |
+| `oracle`（标准答案） | 100.00 | 100.00 | 1.000 | 1.000 | 1.000 | 100.00 | 100.00 | — |
+
+![StoicEval L3 4 模型能力阶梯对比](results/l3-maintainer-20261210/charts/01_model_ladder_clean15_vs_zc6.png)
+
+> 为防止数据污染与刷榜作弊，最终题目包与隐藏测试集均保持私有不公开。完整分析请见 [中文详细报告](results/l3-maintainer-20261210/README.zh-CN.md)、[English Report](results/l3-maintainer-20261210/README.md) 与 [脱敏汇总数据 (`summary.json`)](results/l3-maintainer-20261210/summary.json)。
+
+---
+
 ## 总体架构
 
 ```mermaid

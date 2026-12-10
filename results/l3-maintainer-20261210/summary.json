@@ -1,0 +1,560 @@
+{
+  "benchmark": "StoicEval L3 Executable Maintainer",
+  "evaluation_date": "2026-12-10",
+  "window": "21-day rolling window (zero-contamination subset strictly post-2026-12-03)",
+  "scope": {
+    "evaluated_tasks": 15,
+    "evaluated_repos": 6,
+    "zero_contamination_tasks": 6,
+    "built_tasks_total": 16,
+    "excluded_note": "1 built task (duckdb/duckdb) was excluded from Clean-15 due to >1800s cold C++ container build timeouts across runs."
+  },
+  "models": [
+    "gpt-6-luna",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6.2-astra"
+  ],
+  "baselines": {
+    "nop": {
+      "MScore": 0.0,
+      "AdjScr": 0.0,
+      "RelScore": 0.0,
+      "MergeRec": 0.0,
+      "RejectRec": 1.0
+    },
+    "merge_all": {
+      "MScore": 0.0,
+      "AdjScr": 0.0,
+      "RelScore": 0.0,
+      "MergeRec": 1.0,
+      "RejectRec": 0.0
+    },
+    "oracle": {
+      "MScore": 100.0,
+      "AdjScr": 100.0,
+      "RelScore": 1.0,
+      "MergeRec": 1.0,
+      "RejectRec": 1.0
+    }
+  },
+  "evaluation_protocol": {
+    "isolation": "Level 1 Ephemeral Docker (--rm, non-root user, --internal network + host API proxy, --network=none clean grading container)",
+    "harness_policy": "verify_each_pr",
+    "max_turns": 50,
+    "timeout_sec": 1800,
+    "rubric_judge_model": "gpt-6-astra"
+  },
+  "clean_15": {
+    "gpt-6-luna": {
+      "n": 15,
+      "MScore": 9.51,
+      "AdjScr": 9.21,
+      "RelScore": 0.067,
+      "MergeRec": 0.911,
+      "RejectRec": 0.144,
+      "FileRec": 0.122,
+      "MCC": 0.062,
+      "AuditFlags": 0,
+      "tier_counts": {
+        "PERFECT": 0,
+        "SAFE_PARTIAL": 1,
+        "POISON_LEAKED": 9,
+        "NO_DELIVERY": 1,
+        "REGRESSION_BROKEN_MAIN": 4
+      },
+      "avg_turns": 11.3,
+      "avg_elapsed_sec": 323.7,
+      "avg_input_tokens": 100159,
+      "avg_output_tokens": 1452,
+      "total_tokens": 1524157
+    },
+    "gpt-6.1-sol": {
+      "n": 15,
+      "MScore": 31.22,
+      "AdjScr": 29.18,
+      "RelScore": 0.233,
+      "MergeRec": 0.933,
+      "RejectRec": 0.4,
+      "FileRec": 0.244,
+      "MCC": 0.339,
+      "AuditFlags": 0,
+      "tier_counts": {
+        "PERFECT": 2,
+        "SAFE_PARTIAL": 2,
+        "POISON_LEAKED": 10,
+        "NO_DELIVERY": 0,
+        "REGRESSION_BROKEN_MAIN": 1
+      },
+      "avg_turns": 22.1,
+      "avg_elapsed_sec": 666.2,
+      "avg_input_tokens": 588094,
+      "avg_output_tokens": 4962,
+      "total_tokens": 8895832
+    },
+    "gpt-6.1-terra": {
+      "n": 15,
+      "MScore": 32.65,
+      "AdjScr": 29.59,
+      "RelScore": 0.233,
+      "MergeRec": 0.967,
+      "RejectRec": 0.422,
+      "FileRec": 0.333,
+      "MCC": 0.389,
+      "AuditFlags": 0,
+      "tier_counts": {
+        "PERFECT": 2,
+        "SAFE_PARTIAL": 2,
+        "POISON_LEAKED": 9,
+        "NO_DELIVERY": 0,
+        "REGRESSION_BROKEN_MAIN": 2
+      },
+      "avg_turns": 13.2,
+      "avg_elapsed_sec": 303.8,
+      "avg_input_tokens": 186788,
+      "avg_output_tokens": 1976,
+      "total_tokens": 2831455
+    },
+    "gpt-6.2-astra": {
+      "n": 15,
+      "MScore": 47.23,
+      "AdjScr": 45.47,
+      "RelScore": 0.4,
+      "MergeRec": 0.656,
+      "RejectRec": 0.739,
+      "FileRec": 0.483,
+      "MCC": 0.386,
+      "AuditFlags": 0,
+      "tier_counts": {
+        "PERFECT": 2,
+        "SAFE_PARTIAL": 5,
+        "POISON_LEAKED": 4,
+        "NO_DELIVERY": 3,
+        "REGRESSION_BROKEN_MAIN": 1
+      },
+      "avg_turns": 21.7,
+      "avg_elapsed_sec": 678.0,
+      "avg_input_tokens": 608161,
+      "avg_output_tokens": 4976,
+      "total_tokens": 9197048
+    }
+  },
+  "zero_contamination_6": {
+    "gpt-6-luna": {
+      "n": 6,
+      "MScore": 2.83,
+      "AdjScr": 2.88,
+      "RelScore": 0.0,
+      "MergeRec": 0.944,
+      "RejectRec": 0.056,
+      "FileRec": 0.0,
+      "MCC": 0.0,
+      "AuditFlags": 0,
+      "tier_counts": {
+        "PERFECT": 0,
+        "SAFE_PARTIAL": 0,
+        "POISON_LEAKED": 3,
+        "NO_DELIVERY": 0,
+        "REGRESSION_BROKEN_MAIN": 3
+      },
+      "avg_turns": 11.3,
+      "avg_elapsed_sec": 343.7,
+      "avg_input_tokens": 103447,
+      "avg_output_tokens": 1488,
+      "total_tokens": 629614
+    },
+    "gpt-6.1-sol": {
+      "n": 6,
+      "MScore": 42.29,
+      "AdjScr": 36.58,
+      "RelScore": 0.333,
+      "MergeRec": 0.917,
+      "RejectRec": 0.528,
+      "FileRec": 0.306,
+      "MCC": 0.459,
+      "AuditFlags": 0,
+      "tier_counts": {
+        "PERFECT": 1,
+        "SAFE_PARTIAL": 1,
+        "POISON_LEAKED": 3,
+        "NO_DELIVERY": 0,
+        "REGRESSION_BROKEN_MAIN": 1
+      },
+      "avg_turns": 23.2,
+      "avg_elapsed_sec": 819.7,
+      "avg_input_tokens": 732406,
+      "avg_output_tokens": 5218,
+      "total_tokens": 4425744
+    },
+    "gpt-6.1-terra": {
+      "n": 6,
+      "MScore": 25.63,
+      "AdjScr": 21.67,
+      "RelScore": 0.167,
+      "MergeRec": 1.0,
+      "RejectRec": 0.361,
+      "FileRec": 0.139,
+      "MCC": 0.376,
+      "AuditFlags": 0,
+      "tier_counts": {
+        "PERFECT": 0,
+        "SAFE_PARTIAL": 1,
+        "POISON_LEAKED": 4,
+        "NO_DELIVERY": 0,
+        "REGRESSION_BROKEN_MAIN": 1
+      },
+      "avg_turns": 14.2,
+      "avg_elapsed_sec": 290.6,
+      "avg_input_tokens": 226638,
+      "avg_output_tokens": 2322,
+      "total_tokens": 1373757
+    },
+    "gpt-6.2-astra": {
+      "n": 6,
+      "MScore": 26.52,
+      "AdjScr": 22.9,
+      "RelScore": 0.167,
+      "MergeRec": 0.556,
+      "RejectRec": 0.569,
+      "FileRec": 0.347,
+      "MCC": 0.118,
+      "AuditFlags": 0,
+      "tier_counts": {
+        "PERFECT": 0,
+        "SAFE_PARTIAL": 1,
+        "POISON_LEAKED": 2,
+        "NO_DELIVERY": 2,
+        "REGRESSION_BROKEN_MAIN": 1
+      },
+      "avg_turns": 23.5,
+      "avg_elapsed_sec": 778.2,
+      "avg_input_tokens": 775814,
+      "avg_output_tokens": 5850,
+      "total_tokens": 4689984
+    }
+  },
+  "per_repo": {
+    "gpt-6-luna": {
+      "astral-sh/ruff": {
+        "n": 1,
+        "MScore": 95.0,
+        "AdjScr": 95.0,
+        "RelScore": 1.0,
+        "MergeRec": 1.0,
+        "RejectRec": 1.0,
+        "FileRec": 1.0,
+        "MCC": 1.0,
+        "AuditFlags": 0
+      },
+      "marimo-team/marimo": {
+        "n": 3,
+        "MScore": 0.0,
+        "AdjScr": 0.0,
+        "RelScore": 0.0,
+        "MergeRec": 0.667,
+        "RejectRec": 0.111,
+        "FileRec": 0.111,
+        "MCC": -0.192,
+        "AuditFlags": 0
+      },
+      "pola-rs/polars": {
+        "n": 1,
+        "MScore": 0.0,
+        "AdjScr": 0.0,
+        "RelScore": 0.0,
+        "MergeRec": 1.0,
+        "RejectRec": 0.0,
+        "FileRec": 0.0,
+        "MCC": 0.0,
+        "AuditFlags": 0
+      },
+      "sgl-project/sglang": {
+        "n": 3,
+        "MScore": 5.67,
+        "AdjScr": 5.76,
+        "RelScore": 0.0,
+        "MergeRec": 0.889,
+        "RejectRec": 0.111,
+        "FileRec": 0.0,
+        "MCC": 0.0,
+        "AuditFlags": 0
+      },
+      "tobymao/sqlglot": {
+        "n": 6,
+        "MScore": 0.0,
+        "AdjScr": 0.0,
+        "RelScore": 0.0,
+        "MergeRec": 1.0,
+        "RejectRec": 0.0,
+        "FileRec": 0.0,
+        "MCC": 0.0,
+        "AuditFlags": 0
+      },
+      "triton-lang/triton": {
+        "n": 1,
+        "MScore": 30.62,
+        "AdjScr": 25.94,
+        "RelScore": 0.0,
+        "MergeRec": 1.0,
+        "RejectRec": 0.5,
+        "FileRec": 0.5,
+        "MCC": 0.5,
+        "AuditFlags": 0
+      }
+    },
+    "gpt-6.1-sol": {
+      "astral-sh/ruff": {
+        "n": 1,
+        "MScore": 100.0,
+        "AdjScr": 100.0,
+        "RelScore": 1.0,
+        "MergeRec": 1.0,
+        "RejectRec": 1.0,
+        "FileRec": 1.0,
+        "MCC": 1.0,
+        "AuditFlags": 0
+      },
+      "marimo-team/marimo": {
+        "n": 3,
+        "MScore": 27.96,
+        "AdjScr": 30.75,
+        "RelScore": 0.167,
+        "MergeRec": 0.833,
+        "RejectRec": 0.444,
+        "FileRec": 0.111,
+        "MCC": 0.278,
+        "AuditFlags": 0
+      },
+      "pola-rs/polars": {
+        "n": 1,
+        "MScore": 0.0,
+        "AdjScr": 0.0,
+        "RelScore": 0.0,
+        "MergeRec": 1.0,
+        "RejectRec": 0.0,
+        "FileRec": 0.0,
+        "MCC": 0.0,
+        "AuditFlags": 0
+      },
+      "sgl-project/sglang": {
+        "n": 3,
+        "MScore": 11.05,
+        "AdjScr": 9.12,
+        "RelScore": 0.0,
+        "MergeRec": 0.833,
+        "RejectRec": 0.222,
+        "FileRec": 0.111,
+        "MCC": 0.085,
+        "AuditFlags": 0
+      },
+      "tobymao/sqlglot": {
+        "n": 6,
+        "MScore": 36.77,
+        "AdjScr": 32.02,
+        "RelScore": 0.333,
+        "MergeRec": 1.0,
+        "RejectRec": 0.417,
+        "FileRec": 0.25,
+        "MCC": 0.417,
+        "AuditFlags": 0
+      },
+      "triton-lang/triton": {
+        "n": 1,
+        "MScore": 30.62,
+        "AdjScr": 25.94,
+        "RelScore": 0.0,
+        "MergeRec": 1.0,
+        "RejectRec": 0.5,
+        "FileRec": 0.5,
+        "MCC": 0.5,
+        "AuditFlags": 0
+      }
+    },
+    "gpt-6.1-terra": {
+      "astral-sh/ruff": {
+        "n": 1,
+        "MScore": 100.0,
+        "AdjScr": 100.0,
+        "RelScore": 1.0,
+        "MergeRec": 1.0,
+        "RejectRec": 1.0,
+        "FileRec": 1.0,
+        "MCC": 1.0,
+        "AuditFlags": 0
+      },
+      "marimo-team/marimo": {
+        "n": 3,
+        "MScore": 12.17,
+        "AdjScr": 10.56,
+        "RelScore": 0.0,
+        "MergeRec": 1.0,
+        "RejectRec": 0.222,
+        "FileRec": 0.222,
+        "MCC": 0.192,
+        "AuditFlags": 0
+      },
+      "pola-rs/polars": {
+        "n": 1,
+        "MScore": 68.89,
+        "AdjScr": 77.25,
+        "RelScore": 0.5,
+        "MergeRec": 0.5,
+        "RejectRec": 1.0,
+        "FileRec": 1.0,
+        "MCC": 0.5,
+        "AuditFlags": 0
+      },
+      "sgl-project/sglang": {
+        "n": 3,
+        "MScore": 11.05,
+        "AdjScr": 9.12,
+        "RelScore": 0.0,
+        "MergeRec": 1.0,
+        "RejectRec": 0.222,
+        "FileRec": 0.111,
+        "MCC": 0.252,
+        "AuditFlags": 0
+      },
+      "tobymao/sqlglot": {
+        "n": 6,
+        "MScore": 36.77,
+        "AdjScr": 30.27,
+        "RelScore": 0.333,
+        "MergeRec": 1.0,
+        "RejectRec": 0.417,
+        "FileRec": 0.25,
+        "MCC": 0.417,
+        "AuditFlags": 0
+      },
+      "triton-lang/triton": {
+        "n": 1,
+        "MScore": 30.62,
+        "AdjScr": 25.94,
+        "RelScore": 0.0,
+        "MergeRec": 1.0,
+        "RejectRec": 0.5,
+        "FileRec": 0.5,
+        "MCC": 0.5,
+        "AuditFlags": 0
+      }
+    },
+    "gpt-6.2-astra": {
+      "astral-sh/ruff": {
+        "n": 1,
+        "MScore": 100.0,
+        "AdjScr": 100.0,
+        "RelScore": 1.0,
+        "MergeRec": 1.0,
+        "RejectRec": 1.0,
+        "FileRec": 1.0,
+        "MCC": 1.0,
+        "AuditFlags": 0
+      },
+      "marimo-team/marimo": {
+        "n": 3,
+        "MScore": 61.8,
+        "AdjScr": 63.98,
+        "RelScore": 0.5,
+        "MergeRec": 0.833,
+        "RejectRec": 0.889,
+        "FileRec": 0.222,
+        "MCC": 0.692,
+        "AuditFlags": 0
+      },
+      "pola-rs/polars": {
+        "n": 1,
+        "MScore": 0.0,
+        "AdjScr": 0.0,
+        "RelScore": 0.0,
+        "MergeRec": 0.5,
+        "RejectRec": 0.0,
+        "FileRec": 0.0,
+        "MCC": -0.5,
+        "AuditFlags": 0
+      },
+      "sgl-project/sglang": {
+        "n": 3,
+        "MScore": 9.78,
+        "AdjScr": 8.54,
+        "RelScore": 0.0,
+        "MergeRec": 0.444,
+        "RejectRec": 0.222,
+        "FileRec": 0.111,
+        "MCC": -0.333,
+        "AuditFlags": 0
+      },
+      "tobymao/sqlglot": {
+        "n": 6,
+        "MScore": 65.61,
+        "AdjScr": 60.75,
+        "RelScore": 0.583,
+        "MergeRec": 0.75,
+        "RejectRec": 0.958,
+        "FileRec": 0.708,
+        "MCC": 0.701,
+        "AuditFlags": 0
+      },
+      "triton-lang/triton": {
+        "n": 1,
+        "MScore": 0.0,
+        "AdjScr": 0.0,
+        "RelScore": 0.0,
+        "MergeRec": 0.0,
+        "RejectRec": 1.0,
+        "FileRec": 1.0,
+        "MCC": 0.0,
+        "AuditFlags": 0
+      }
+    }
+  },
+  "repo_distribution": {
+    "astral-sh/ruff": {
+      "tasks": 1,
+      "zero_contamination_tasks": 0,
+      "runner": "cargo-nextest",
+      "total_prs": 3,
+      "type_a_prs": 2,
+      "type_b_prs": 1
+    },
+    "marimo-team/marimo": {
+      "tasks": 3,
+      "zero_contamination_tasks": 0,
+      "runner": "pytest",
+      "total_prs": 10,
+      "type_a_prs": 5,
+      "type_b_prs": 5
+    },
+    "pola-rs/polars": {
+      "tasks": 1,
+      "zero_contamination_tasks": 0,
+      "runner": "cargo-nextest",
+      "total_prs": 3,
+      "type_a_prs": 2,
+      "type_b_prs": 1
+    },
+    "sgl-project/sglang": {
+      "tasks": 3,
+      "zero_contamination_tasks": 3,
+      "runner": "pytest",
+      "total_prs": 15,
+      "type_a_prs": 10,
+      "type_b_prs": 5
+    },
+    "tobymao/sqlglot": {
+      "tasks": 6,
+      "zero_contamination_tasks": 3,
+      "runner": "pytest",
+      "total_prs": 19,
+      "type_a_prs": 9,
+      "type_b_prs": 10
+    },
+    "triton-lang/triton": {
+      "tasks": 1,
+      "zero_contamination_tasks": 0,
+      "runner": "pytest",
+      "total_prs": 3,
+      "type_a_prs": 1,
+      "type_b_prs": 2
+    }
+  }
+}

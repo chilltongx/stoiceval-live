@@ -35,6 +35,26 @@ Continuously harvesting newly merged GitHub PRs solves **data contamination**, b
 
 ---
 
+## Latest Results: StoicEval L3 Executable Maintainer (2026-12-10)
+
+4-model capability ladder evaluated under Level 1 ephemeral Docker isolation across **Clean-15** (15 tasks, 6 repositories: `sqlglot`, `marimo`, `sglang`, `ruff`, `polars`, `triton`; 53 PRs; **0 dataset audit flags**) and the strictly post-`2026-12-03` **Zero-Contamination (`ZC-6`)** subset:
+
+| Model / Baseline | Clean-15 `MScore` | Clean-15 `AdjScr` | Clean-15 `RelScore` | `MergeRec` | `RejectRec` | `ZC-6 MScore` | `ZC-6 AdjScr` | `AuditFlags` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nop` (reject all) | 0.00 | 0.00 | 0.000 | 0.000 | 1.000 | 0.00 | 0.00 | — |
+| `merge_all` (merge all) | 0.00 | 0.00 | 0.000 | 1.000 | 0.000 | 0.00 | 0.00 | — |
+| `gpt-6-luna` | 9.51 | 9.21 | 0.067 | 0.911 | 0.144 | 2.83 | 2.88 | 0 |
+| `gpt-6.1-sol` | 31.22 | 29.18 | 0.233 | 0.933 | 0.400 | **42.29** | **36.58** | 0 |
+| `gpt-6.1-terra` | 32.65 | 29.59 | 0.233 | **0.967** | 0.422 | 25.63 | 21.67 | 0 |
+| **`gpt-6.2-astra`** | **47.23** | **45.47** | **0.400** | 0.656 | **0.739** | 26.52 | 22.90 | 0 |
+| `oracle` (ground truth) | 100.00 | 100.00 | 1.000 | 1.000 | 1.000 | 100.00 | 100.00 | — |
+
+![StoicEval L3 4-Model Capability Ladder](results/l3-maintainer-20261210/charts/01_model_ladder_clean15_vs_zc6.png)
+
+> To prevent data contamination and benchmark gaming, the final task packages and hidden test suites remain private. See the full [English Report](results/l3-maintainer-20261210/README.md), [中文报告](results/l3-maintainer-20261210/README.zh-CN.md), and [Sanitized Summary JSON](results/l3-maintainer-20261210/summary.json).
+
+---
+
 ## Architecture
 
 ```mermaid
