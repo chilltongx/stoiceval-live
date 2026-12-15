@@ -9,15 +9,37 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from typing import Any
 
 from stoiceval_live.adapters.llm import OpenAICompatibleProvider
 from stoiceval_live.adapters.solver import CommandSolverAdapter, SolverAdapter
 from stoiceval_live.config import EngineConfig, load_repo_profiles
+from stoiceval_live.engine.cost_hillclimb import (
+    ReviewAgentConfig,
+    analyze_cost_pareto,
+    load_pricing_table,
+    render_cost_pareto_markdown,
+    run_cost_hillclimb,
+)
+from stoiceval_live.engine.maintainer_pilot import analyze_pilot, archived_layout_audit, pilot_plan
+from stoiceval_live.engine.memory_gate import (
+    evaluate_memory_promotion,
+    render_memory_gate_markdown,
+    split_packages_temporally,
+)
 from stoiceval_live.engine.pipeline import LiveEvalPipeline
 from stoiceval_live.engine.review_compare import (
     compare_review_reports,
     render_comparison_markdown,
     run_single_vs_multi_compare,
+)
+from stoiceval_live.engine.review_diagnostics import (
+    compute_noise_floor,
+    diagnose_review_reports,
+    render_diagnostics_markdown,
+    render_noise_floor_markdown,
+    run_effort_ladder_diagnose,
+    run_noise_floor_eval,
 )
 from stoiceval_live.engine.review_pipeline import (
     build_fix_pairs,
@@ -28,13 +50,16 @@ from stoiceval_live.engine.review_pipeline import (
     run_codex_review_eval,
     run_multi_agent_review_eval,
 )
+from stoiceval_live.engine.review_release import RELEASE_SCHEMA, calibrate_witnesses, freeze_review, require_draft
 from stoiceval_live.memory.pitfall_memory import PitfallMemoryStore
 from stoiceval_live.package.packager import export_blind_release, export_harbor_task
+from stoiceval_live.runtime.behavior import BehaviorLibrary
 from stoiceval_live.runtime.review_grader import (
     ReviewVerdict,
     classify_poc_outcome,
     grade_review_verdict,
 )
+from stoiceval_live.runtime.sandbox_receipts import audit_files, load_run
 from stoiceval_live.runtime.verifier import DockerPytestVerifier, LocalPytestVerifier
 from stoiceval_live.select.regression import CoverageReverseIndex
 from stoiceval_live.strip.stripper import (
@@ -133,6 +158,8 @@ def _build_parser() -> argparse.ArgumentParser:
     follow_p.add_argument("--prepare-only", action="store_true")
     follow_p.add_argument("--docker", action="store_true")
     follow_p.add_argument("--solver", action="append", default=[])
+    for command in (cycle_p, follow_p):
+        command.add_argument("--solver-image", help="Run the solver offline in this local Docker image; also enables Docker grading")
     follow_p.add_argument(
         "--multi-agent-review",
         action="store_true",
@@ -258,19 +285,91 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Re-mine a specific PR: `N` (single --repo) or `owner/repo#N` (repeatable; skips balancing)",
     )
+    rmine_p.add_argument(
+        "--technical-only",
+        action="store_true",
+        help="Keep only defect-backed technical rejections/request_changes and boost reverted PR ratio",
+    )
     rmine_p.add_argument("--out", type=Path, default=Path(".stoiceval/review-candidates.json"))
 
     rpack_p = sub.add_parser("review-pack", help="Build history-carved blind review packages.")
     rpack_p.add_argument("--candidates", type=Path, required=True, help="JSON from review-mine")
     rpack_p.add_argument("--out", type=Path, default=Path(".stoiceval/review-packages"))
     rpack_p.add_argument("--repos-cache", type=Path, default=Path(".stoiceval/repos"))
+    rpack_p.add_argument(
+        "--with-after-fix",
+        action="store_true",
+        help="Project anchor-local repairs onto the same base and include the controls in this manifest",
+    )
+
+    calibrate = sub.add_parser("review-calibrate", help="Execute trusted curator witnesses on base/PR/fixed")
+    calibrate.add_argument("--packages", type=Path, required=True)
+    calibrate.add_argument("--witnesses", type=Path, required=True, help="Trusted test patches and commands")
+    calibrate.add_argument("--timeout", type=int, default=180)
+    calibrate.add_argument("--out", type=Path, required=True)
+    library = sub.add_parser("behavior-index", help="Validate and unify Feature, Defect and Fix evidence")
+    library.add_argument("--input", type=Path, action="append", required=True)
+    library.add_argument("--out", type=Path, required=True)
+    pilot = sub.add_parser("maintainer-plan", help="Pre-register up to 30 verified L3 tasks, offline")
+    pilot.add_argument("--task-dir", type=Path, action="append", required=True)
+    pilot.add_argument("--model", action="append", required=True)
+    pilot.add_argument("--since", required=True, help="Exclusive UTC time cutoff")
+    pilot.add_argument("--repeats", type=int, default=2)
+    pilot.add_argument("--limit", type=int, default=30)
+    pilot.add_argument("--out", type=Path, required=True)
+    layout = sub.add_parser("maintainer-layout-audit", help="Check fixed PR position rules on archived packages, offline")
+    layout.add_argument("--task-dir", type=Path, action="append", required=True)
+    layout.add_argument("--out", type=Path, required=True)
+    records = sub.add_parser("sandbox-audit", help="Verify saved L3 submissions and grade histories offline")
+    records.add_argument("--run-meta", type=Path, nargs="+", action="extend", required=True)
+    records.add_argument("--out", type=Path, required=True)
+    audit = sub.add_parser("maintainer-report", help="Audit matched L3 pilot run_meta files")
+    audit.add_argument("--plan", type=Path, required=True)
+    audit.add_argument("--run-meta", type=Path, action="append", required=True)
+    audit.add_argument("--regrade", type=Path, action="append", default=[], help="Complete sealed corrected task receipt")
+    audit.add_argument("--review-out", type=Path, help="Write a separate model-blind review packet")
+    audit.add_argument("--review", type=Path, action="append", default=[], help="Independent review receipt")
+    audit.add_argument("--replay", type=Path, action="append", default=[], help="Curator regression replay receipt")
+    audit.add_argument("--out", type=Path, required=True)
+    replay = sub.add_parser("maintainer-replay", help="Replay a curator test against a frozen rejection")
+    mode = replay.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--plan", type=Path)
+    mode.add_argument("--archived", action="store_true", help="Diagnostic only, bound to the archived Clean-15 run")
+    for arg in ("task-dir", "run-meta", "spec", "curator-test", "out"):
+        replay.add_argument("--" + arg, type=Path, required=True)
+    replay.add_argument("--pr", required=True)
+    replay.add_argument("--finding-index", type=int, help="Zero-based index if the rejected PR has multiple findings")
+    replay.add_argument("--control", type=Path, help="Optional curator source patch on top of the proposed PR")
+    replay.add_argument("--repeats", type=int, choices=range(2, 6), default=2)
+    triage = sub.add_parser("maintainer-triage-challenges", help="Build a model-blind challenge queue from maintainer runs")
+    triage.add_argument("--tasks-root", type=Path, required=True)
+    triage.add_argument("--run-meta", type=Path, action="append", required=True)
+    triage.add_argument("--out", type=Path, required=True)
+    triage.add_argument("--md-out", type=Path, default=None)
+    triage.add_argument("--work-dir", type=Path, default=None)
+    triage.add_argument("--ledger-dir", type=Path, help="Private append-only issue directory")
+    triage.add_argument("--plan", type=Path, help="Frozen plan for pilot replay")
+    triage.add_argument("--redact", action="append", help="Additional reviewer alias")
+    triage.add_argument("--synthesize-witness", action="store_true", help="Opt-in automated witness synthesis for queued challenges")
+    freeze = sub.add_parser("review-freeze", help="Create a new digest-bound release; list all excluded rows")
+    for arg in ("packages", "supervision", "probe", "out"):
+        freeze.add_argument("--" + arg, type=Path, required=True)
+    freeze.add_argument("--evidence", type=Path)
+    freeze.add_argument("--since", required=True, help="Exclusive live cutoff, ISO timestamp with zone")
 
     rgrade_p = sub.add_parser("review-grade", help="Grade a structured PR review verdict JSON.")
     rgrade_p.add_argument("--package", type=Path, required=True, help="Packaged task directory")
     rgrade_p.add_argument("--verdict", type=Path, required=True, help="Verdict JSON file")
     rgrade_p.add_argument("--verify-poc", action="store_true", help="Run executable PoC verification")
+    rgrade_p.add_argument(
+        "--scoring-version",
+        choices=("v2", "v3", "v4", "v5"),
+        default="v5",
+        help="v5: fixed-control evidence; v2-v4: historical scoring",
+    )
 
     reval_p = sub.add_parser("review-eval", help="Run blind PR review eval on packaged tasks.")
+    reval_p.add_argument("--exploratory", action="store_true", help="Allow unfrozen pilots only")
     reval_p.add_argument("--packages", type=Path, default=Path(".stoiceval/review-packages"))
     reval_p.add_argument("--model", required=True, help="Model ID on the configured relay")
     reval_p.add_argument("--api-base", default=None, help="Override STOICEVAL_API_BASE")
@@ -332,9 +431,21 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable security-lens gating and hunk/finding-scoped slicing to cut token usage",
     )
+    reval_p.add_argument(
+        "--scoring-version",
+        choices=("v2", "v3", "v4", "v5"),
+        default="v5",
+        help="v5: fixed-control evidence; v2-v4: historical scoring",
+    )
+    reval_p.add_argument(
+        "--require-pairs",
+        action="store_true",
+        help="Require before/after-fix pairs in manifest.json and report pair flip-rate & gated score",
+    )
     reval_p.add_argument("--out", type=Path, default=None)
 
     rsup_p = sub.add_parser("review-supervise", help="Run StoicEval Reviewer Gate on review packages.")
+    rsup_p.add_argument("--skeptic-model", help="Independent, label-blind contract challenge")
     rsup_p.add_argument("--packages", type=Path, default=Path(".stoiceval/review-packages"))
     rsup_p.add_argument("--model", default=None, help="Reviewer model ID (defaults to STOICEVAL_REVIEW_MODEL/STOICEVAL_MODEL)")
     rsup_p.add_argument("--api-base", default=None)
@@ -346,7 +457,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rsup_p.add_argument(
         "--apply-revisions",
         action="store_true",
-        help="Write sanitized revised_instruction to blind/PR_CONTEXT.md and approve revised tasks",
+        help="Write sanitized revised_instruction to blind/PR_CONTEXT.md and require another supervision pass",
     )
     rsup_p.add_argument(
         "--multi-agent",
@@ -421,6 +532,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Also re-run gpu-4090 tasks remotely via WSL2GpuRunner",
     )
     rrev_p.add_argument("--timeout", type=int, default=180)
+    rrev_p.add_argument(
+        "--scoring-version",
+        choices=("v2", "v3", "v4", "v5"),
+        default="v5",
+        help="v5: fixed-control evidence; v2-v4: historical scoring",
+    )
     rrev_p.add_argument("--out", type=Path, default=None)
 
     rpair_p = sub.add_parser(
@@ -454,11 +571,31 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     rcmp_p.add_argument("--baseline", type=Path, default=None, help="Existing single-agent report JSON")
     rcmp_p.add_argument("--multi-agent", type=Path, default=None, help="Existing multi-agent report JSON")
+    rcmp_p.add_argument(
+        "--baseline-repeat",
+        type=Path,
+        action="append",
+        default=[],
+        help="Additional replicate JSON reports for baseline (enables 2-level bootstrap)",
+    )
+    rcmp_p.add_argument(
+        "--multi-agent-repeat",
+        type=Path,
+        action="append",
+        default=[],
+        help="Additional replicate JSON reports for multi-agent (enables 2-level bootstrap)",
+    )
+    rcmp_p.add_argument("--expected-delta", type=float, default=None, help="Expected score gain (%) for noise gate")
+    rcmp_p.add_argument("--pricing", type=Path, default=None, help="Optional JSON pricing table (USD/1M tokens)")
+    rcmp_p.add_argument("--cost-input-per-m", type=float, default=None, help="Override input USD/1M tokens")
+    rcmp_p.add_argument("--cost-output-per-m", type=float, default=None, help="Override output USD/1M tokens")
     rcmp_p.add_argument("--arbitration", type=Path, default=None, help="Optional arbitration JSON for Clean split")
     rcmp_p.add_argument("--mermaid-trace", type=Path, default=None, help="Optional messages.jsonl for Mermaid")
     rcmp_p.add_argument("--out", type=Path, default=None, help="Optional Markdown report output path")
     rcmp_p.add_argument("--json-out", type=Path, default=None, help="Optional JSON comparison output path")
     rcmp_p.add_argument("--run-both", action="store_true", help="Run matched single vs multi eval live")
+    rcmp_p.add_argument("--exploratory", action="store_true")
+    rcmp_p.add_argument("--scoring-version", choices=("v2", "v3", "v4", "v5"), default="v5")
     rcmp_p.add_argument("--packages", type=Path, default=Path(".stoiceval/review-packages"))
     rcmp_p.add_argument("--model", default=None, help="Model ID for --run-both")
     rcmp_p.add_argument("--api-base", default=None)
@@ -480,16 +617,233 @@ def _build_parser() -> argparse.ArgumentParser:
     rcmp_p.add_argument("--lang", default="en", choices=("en", "zh"))
     rcmp_p.add_argument("--out-dir", type=Path, default=Path(".stoiceval/compare"))
 
+    rnoise_p = sub.add_parser(
+        "review-noise-floor",
+        help="Measure run-to-run noise floor, flip rate, and MDE across replicate runs.",
+    )
+    rnoise_p.add_argument("--report", type=Path, action="append", default=[], help="Saved review-eval report JSON (repeatable, >=2)")
+    rnoise_p.add_argument("--expected-delta", type=float, default=None, help="Expected gain (%) to gate against MDE")
+    rnoise_p.add_argument("--out", type=Path, default=None, help="Optional Markdown output path")
+    rnoise_p.add_argument("--json-out", type=Path, default=None, help="Optional JSON output path")
+    rnoise_p.add_argument("--run-repeats", type=int, default=0, help="Run N live replicates instead of offline reports")
+    rnoise_p.add_argument("--packages", type=Path, default=Path(".stoiceval/review-packages"))
+    rnoise_p.add_argument("--model", default=None)
+    rnoise_p.add_argument("--api-base", default=None)
+    rnoise_p.add_argument("--effort", default="medium", choices=("low", "medium", "high"))
+    rnoise_p.add_argument("--review-depth", default="auto", choices=("auto", "quick", "standard", "deep"))
+    rnoise_p.add_argument("--voter-count", type=int, default=2)
+    rnoise_p.add_argument("--profiles", type=Path, default=None)
+    rnoise_p.add_argument("--task-id", action="append", default=[])
+    rnoise_p.add_argument("--approved-from", type=Path, default=None)
+    rnoise_p.add_argument("--memory-dir", type=Path, default=None)
+    rnoise_p.add_argument("--no-poc", action="store_true")
+    rnoise_p.add_argument("--token-efficient", action="store_true")
+    rnoise_p.add_argument("--scoring-version", choices=("v2", "v3", "v4", "v5"), default="v5")
+    rnoise_p.add_argument("--workers", type=int, default=1)
+    rnoise_p.add_argument("--resume", action="store_true")
+    rnoise_p.add_argument("--lang", default="en", choices=("en", "zh"))
+    rnoise_p.add_argument("--out-dir", type=Path, default=Path(".stoiceval/noise-floor"))
+
+    rdiag_p = sub.add_parser(
+        "review-diagnose",
+        help="Run automated baseline diagnostics (floor/ceiling, ties, all-fail, effort scaling).",
+    )
+    rdiag_p.add_argument("--report", type=Path, action="append", default=[], help="Saved review-eval report JSON (repeatable)")
+    rdiag_p.add_argument("--label", action="append", default=[], help="Optional label for each --report")
+    rdiag_p.add_argument("--saturation", type=float, default=95.0, help="Ceiling saturation threshold (%)")
+    rdiag_p.add_argument("--max-tie-rate", type=float, default=0.75, help="High tie-rate warning threshold (0-1)")
+    rdiag_p.add_argument("--out", type=Path, default=None, help="Optional Markdown output path")
+    rdiag_p.add_argument("--json-out", type=Path, default=None, help="Optional JSON output path")
+    rdiag_p.add_argument("--run-effort-ladder", action="store_true", help="Run live low/medium/high effort ladder")
+    rdiag_p.add_argument("--efforts", default="low,medium,high", help="Comma-separated efforts for ladder")
+    rdiag_p.add_argument("--packages", type=Path, default=Path(".stoiceval/review-packages"))
+    rdiag_p.add_argument("--model", default=None)
+    rdiag_p.add_argument("--api-base", default=None)
+    rdiag_p.add_argument("--review-depth", default="auto", choices=("auto", "quick", "standard", "deep"))
+    rdiag_p.add_argument("--voter-count", type=int, default=2)
+    rdiag_p.add_argument("--profiles", type=Path, default=None)
+    rdiag_p.add_argument("--task-id", action="append", default=[])
+    rdiag_p.add_argument("--approved-from", type=Path, default=None)
+    rdiag_p.add_argument("--no-poc", action="store_true")
+    rdiag_p.add_argument("--token-efficient", action="store_true")
+    rdiag_p.add_argument("--scoring-version", choices=("v2", "v3", "v4", "v5"), default="v5")
+    rdiag_p.add_argument("--workers", type=int, default=1)
+    rdiag_p.add_argument("--lang", default="en", choices=("en", "zh"))
+    rdiag_p.add_argument("--out-dir", type=Path, default=Path(".stoiceval/diagnostics"))
+
+    rmem_p = sub.add_parser(
+        "review-memory-gate",
+        help="Temporal Train/Test split, Gate-3 hygiene audit, and PitfallMemory promotion/rollback.",
+    )
+    rmem_p.add_argument("--split-only", action="store_true", help="Only compute chronological Train/Test split")
+    rmem_p.add_argument("--packages", type=Path, default=Path(".stoiceval/review-packages"))
+    rmem_p.add_argument("--train-ratio", type=float, default=0.7)
+    rmem_p.add_argument("--cutoff-ts", default=None, help="Optional explicit ISO timestamp cutoff")
+    rmem_p.add_argument("--stratify-by-repo", action="store_true")
+    rmem_p.add_argument("--approved-from", type=Path, default=None)
+    rmem_p.add_argument("--audit-hygiene", action="store_true", help="Audit PitfallMemoryStore for Gate-3 leakage")
+    rmem_p.add_argument("--quarantine", action="store_true", help="Quarantine violating facts during --audit-hygiene")
+    rmem_p.add_argument("--memory-dir", type=Path, default=Path(".stoiceval/review-memory"))
+    rmem_p.add_argument("--baseline-train", type=Path, default=None)
+    rmem_p.add_argument("--candidate-train", type=Path, default=None)
+    rmem_p.add_argument("--baseline-test", type=Path, default=None)
+    rmem_p.add_argument("--candidate-test", type=Path, default=None)
+    rmem_p.add_argument("--fact-id", action="append", default=[], help="Candidate fact IDs (default: all candidate facts)")
+    rmem_p.add_argument("--tolerance", type=float, default=0.01)
+    rmem_p.add_argument("--allow-non-regression", action="store_true")
+    rmem_p.add_argument("--noise-mde", type=float, default=None)
+    rmem_p.add_argument("--strict-noise-gate", action="store_true")
+    rmem_p.add_argument("--dry-run", action="store_true")
+    rmem_p.add_argument("--ledger", type=Path, default=None)
+    rmem_p.add_argument("--out", type=Path, default=None)
+    rmem_p.add_argument("--json-out", type=Path, default=None)
+
+    rcost_p = sub.add_parser(
+        "review-hillclimb-cost",
+        help="Offline USD/Pareto analysis or greedy single-axis cost hillclimbing.",
+    )
+    rcost_p.add_argument("--report", action="append", default=[], help="Report path or label=path.json (repeatable)")
+    rcost_p.add_argument("--split", type=Path, default=None, help="Optional temporal split JSON")
+    rcost_p.add_argument("--pricing", type=Path, default=None, help="Optional JSON pricing table (USD/1M tokens)")
+    rcost_p.add_argument("--cost-input-per-m", type=float, default=None)
+    rcost_p.add_argument("--cost-output-per-m", type=float, default=None)
+    rcost_p.add_argument("--out", type=Path, default=None, help="Optional Markdown output path")
+    rcost_p.add_argument("--json-out", type=Path, default=None, help="Optional JSON output path")
+    rcost_p.add_argument("--run-live", action="store_true", help="Run live greedy single-axis cost hillclimbing")
+    rcost_p.add_argument("--packages", type=Path, default=Path(".stoiceval/review-packages"))
+    rcost_p.add_argument("--model", default=None)
+    rcost_p.add_argument("--model-ladder", default="", help="Comma-separated model fallback order")
+    rcost_p.add_argument("--api-base", default=None)
+    rcost_p.add_argument("--effort", default="high", choices=("low", "medium", "high"))
+    rcost_p.add_argument("--review-depth", default="deep", choices=("auto", "quick", "standard", "deep"))
+    rcost_p.add_argument("--voter-count", type=int, default=2)
+    rcost_p.add_argument("--token-efficient", action="store_true")
+    rcost_p.add_argument("--train-ratio", type=float, default=0.7)
+    rcost_p.add_argument("--max-steps", type=int, default=8)
+    rcost_p.add_argument("--stagnation-limit", type=int, default=3)
+    rcost_p.add_argument("--max-score-drop", type=float, default=0.0)
+    rcost_p.add_argument("--max-fp-increase", type=float, default=5.0)
+    rcost_p.add_argument("--profiles", type=Path, default=None)
+    rcost_p.add_argument("--approved-from", type=Path, default=None)
+    rcost_p.add_argument("--no-poc", action="store_true")
+    rcost_p.add_argument("--workers", type=int, default=1)
+    rcost_p.add_argument("--scoring-version", choices=("v2", "v3", "v4", "v5"), default="v5")
+    rcost_p.add_argument("--lang", default="en", choices=("en", "zh"))
+    rcost_p.add_argument("--ledger", type=Path, default=None)
+    rcost_p.add_argument("--out-dir", type=Path, default=Path(".stoiceval/cost-hillclimb"))
+
+    dcol_p = sub.add_parser(
+        "discovery-collect",
+        help="Sidecar: collect PoC-verified latent bugs from saved review reports.",
+    )
+    dcol_p.add_argument("--report", type=Path, action="append", required=True, help="Saved review report JSON (repeatable)")
+    dcol_p.add_argument("--packages", type=Path, default=Path(".stoiceval/review-packages"))
+    dcol_p.add_argument("--out", type=Path, default=Path(".stoiceval/upstream-discoveries"))
+    dcol_p.add_argument("--include-all-verified-blocks", action="store_true")
+
+    dcolm_p = sub.add_parser(
+        "discovery-collect-maintainer",
+        help="Sidecar: collect JUSTIFIED_NEW_BUG findings from live-pr-maintainer grade_v2.json files.",
+    )
+    dcolm_p.add_argument("--grade-json", type=Path, action="append", required=True)
+    dcolm_p.add_argument("--task-dir", type=Path, action="append", required=True)
+    dcolm_p.add_argument("--poc-map", type=Path, required=True)
+    dcolm_p.add_argument("--out", type=Path, default=Path(".stoiceval/upstream-discoveries"))
+    dcolm_p.add_argument("--source-model", default="gpt-6.2-astra")
+
+    dded_p = sub.add_parser(
+        "discovery-dedup",
+        help="Sidecar (front-end): check upstream issues for existing reports before verify/review/publish.",
+    )
+    dded_p.add_argument("--store", type=Path, default=Path(".stoiceval/upstream-discoveries"))
+    dded_p.add_argument("--discovery-id", action="append", default=[])
+
+    dver_p = sub.add_parser(
+        "discovery-verify-head",
+        help="Sidecar (online): check whether collected discoveries still reproduce on upstream HEAD.",
+    )
+    dver_p.add_argument("--store", type=Path, default=Path(".stoiceval/upstream-discoveries"))
+    dver_p.add_argument("--discovery-id", action="append", default=[])
+    dver_p.add_argument("--repos-cache", type=Path, default=Path(".stoiceval/upstream-repos"))
+    dver_p.add_argument("--repo-checkout", action="append", default=[], help="Optional owner/repo=/local/path override")
+    dver_p.add_argument("--remote-ssh-target", default=None, help="SSH host for GPU/Rust remote WSL2 verification")
+    dver_p.add_argument("--remote-wsl-distro", default="Ubuntu-22.04")
+    dver_p.add_argument("--remote-venv", default="/root/src/sglang/.venv")
+    dver_p.add_argument("--timeout", type=int, default=180)
+
+    drev_p = sub.add_parser(
+        "discovery-review",
+        help="Sidecar: run a fresh independent Reviewer Agent to re-audit and draft a GitHub issue.",
+    )
+    drev_p.add_argument("--store", type=Path, default=Path(".stoiceval/upstream-discoveries"))
+    drev_p.add_argument("--discovery-id", action="append", default=[])
+    drev_p.add_argument(
+        "--model",
+        default=None,
+        help="Override review model (defaults to gemini-4-hydrogen when --provider gemini; use gemini-4-neon for complex cases).",
+    )
+    drev_p.add_argument("--api-base", default=None)
+    drev_p.add_argument("--provider", default="auto", choices=("auto", "openai", "gemini"))
+    drev_p.add_argument("--effort", default="high", choices=("low", "medium", "high"))
+    drev_p.add_argument("--no-duplicate-check", action="store_true")
+    drev_p.add_argument("--include-already-fixed", action="store_true")
+    drev_p.add_argument("--timeout", type=int, default=240)
+    drev_p.add_argument("--lang", default="en", choices=("en", "zh"))
+
+    dpub_p = sub.add_parser(
+        "discovery-publish",
+        help="Sidecar: preview (default dry-run) or publish an approved discovery via gh CLI.",
+    )
+    dpub_p.add_argument("--store", type=Path, default=Path(".stoiceval/upstream-discoveries"))
+    dpub_p.add_argument("--discovery-id", required=True)
+    dpub_p.add_argument("--target-repo", default=None, help="Optional owner/repo override")
+    dpub_p.add_argument("--label", action="append", default=[])
+    dpub_p.add_argument("--allow-needs-human", action="store_true")
+    dpub_p.add_argument("--skip-duplicate-check", action="store_true")
+    dpub_p.add_argument("--confirm-publish", action="store_true", help="Actually execute gh issue create (otherwise dry-run)")
+
+    dstat_p = sub.add_parser(
+        "discovery-status",
+        help="Sidecar: inspect discovery store status and records.",
+    )
+    dstat_p.add_argument("--store", type=Path, default=Path(".stoiceval/upstream-discoveries"))
+
+    djules_p = sub.add_parser(
+        "discovery-send-jules",
+        help="Sidecar: dispatch an approved discovery to Google Jules CLI (dry-run by default).",
+    )
+    djules_p.add_argument("--store", type=Path, default=Path(".stoiceval/upstream-discoveries"))
+    djules_p.add_argument("--discovery-id", required=True)
+    djules_p.add_argument("--fork-owner", default="chilltongx")
+    djules_p.add_argument("--target-repo", default=None)
+    djules_p.add_argument("--allow-needs-human", action="store_true")
+    djules_p.add_argument("--confirm-send", action="store_true")
+
+    djpull_p = sub.add_parser(
+        "discovery-pull-jules",
+        help="Sidecar: pull a completed Jules session patch into the discovery record.",
+    )
+    djpull_p.add_argument("--store", type=Path, default=Path(".stoiceval/upstream-discoveries"))
+    djpull_p.add_argument("--discovery-id", required=True)
+    djpull_p.add_argument("--session-id", default=None)
+
+    dexp_p = sub.add_parser(
+        "discovery-experience",
+        help="Sidecar: backfill or summarize local upstream discovery experience ledger.",
+    )
+    dexp_p.add_argument("--store", type=Path, default=Path(".stoiceval/upstream-discoveries"))
+    dexp_p.add_argument("--rebuild", action="store_true")
+
     return parser
 
 
-def _parse_solvers(specs: list[str]) -> list[SolverAdapter]:
+def _parse_solvers(specs: list[str], image: str | None = None) -> list[SolverAdapter]:
     solvers: list[SolverAdapter] = []
     for raw in specs:
         if "=" not in raw:
             raise SystemExit(f"Invalid --solver '{raw}': expected 'name=command template'")
         name, cmd = raw.split("=", 1)
-        solvers.append(CommandSolverAdapter(name.strip(), cmd.strip()))
+        solvers.append(CommandSolverAdapter(name.strip(), cmd.strip(), docker_image=image))
     return solvers
 
 
@@ -502,13 +856,14 @@ def _build_pipeline(args: argparse.Namespace) -> LiveEvalPipeline:
     if getattr(args, "voter_count", None) is not None:
         config.review_voter_count = max(1, int(args.voter_count))
     llm = OpenAICompatibleProvider()
-    if args.docker:
+    solver_image = getattr(args, "solver_image", None)
+    if args.docker or solver_image:
         images = {
             repo: prof.docker_image
             for repo, prof in config.repo_profiles.items()
             if prof.docker_image
         }
-        verifier = DockerPytestVerifier(image_by_repo=images)
+        verifier = DockerPytestVerifier(image_by_repo=images, default_image=solver_image or "python:3.12-slim")
     else:
         py_map = {
             repo: prof.python_executable
@@ -532,7 +887,7 @@ def _build_pipeline(args: argparse.Namespace) -> LiveEvalPipeline:
         config=config,
         llm=llm,
         verifier=verifier,
-        solvers=_parse_solvers(args.solver),
+        solvers=_parse_solvers(args.solver, solver_image),
         memory_store=memory,
         coverage_index=cov_index,
     )
@@ -780,11 +1135,13 @@ def main(argv: list[str] | None = None) -> int:
             out_path=args.out,
             pr_numbers=args.pr_number or None,
             hardware_filter=not args.no_hardware_filter,
+            technical_only=args.technical_only,
         )
         print(
             json.dumps(
                 {
                     "out": str(args.out),
+                    "technical_only": args.technical_only,
                     "total_selected": payload["total_selected"],
                     "dropped": len(payload.get("dropped") or []),
                     "repo_stats": payload["repo_stats"],
@@ -802,6 +1159,7 @@ def main(argv: list[str] | None = None) -> int:
             cands,
             out_dir=args.out,
             repos_cache_dir=args.repos_cache,
+            include_after_fix=args.with_after_fix,
         )
         print(
             json.dumps(
@@ -810,6 +1168,7 @@ def main(argv: list[str] | None = None) -> int:
                     "total": manifest["total"],
                     "succeeded": manifest["succeeded"],
                     "failed": manifest["failed"],
+                    "pairs": len(manifest.get("pairs") or []),
                 },
                 indent=2,
                 ensure_ascii=False,
@@ -817,11 +1176,131 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0 if manifest["failed"] == 0 else 1
 
+    if args.command == "sandbox-audit":
+        if args.out.exists():
+            raise FileExistsError(args.out)
+        result = audit_files(args.run_meta)
+        atomic_write_json(args.out, result)
+        print(json.dumps({"status": result["status"], "counts": result["counts"], "out": str(args.out)}))
+        return int(result["status"] != "PASS")
+
+    if args.command == "maintainer-layout-audit":
+        if args.out.exists():
+            raise FileExistsError(args.out)
+        audit = archived_layout_audit(args.task_dir)
+        atomic_write_json(args.out, audit)
+        print(json.dumps(audit))
+        return int(bool(audit["alerts"]))
+
+    if args.command == "maintainer-replay":
+        from stoiceval_live.engine.maintainer_replay import replay_regression
+
+        if args.out.exists():
+            raise FileExistsError(args.out)
+        data = replay_regression(
+            args.task_dir, load_run(args.run_meta), args.pr,
+            json.loads(args.spec.read_text(encoding="utf-8")), args.curator_test.read_bytes(),
+            plan=json.loads(args.plan.read_text(encoding="utf-8")) if args.plan else None,
+            control=args.control.read_bytes() if args.control else None, repeats=args.repeats,
+            finding_index=args.finding_index,
+        )
+        atomic_write_json(args.out, data)
+        print(json.dumps({
+            "task_id": data["task_id"], "scope": data["scope"], "replay_id": data["replay_id"],
+            "observation": data["outcome"]["classification"], "out": str(args.out),
+        }))
+        return int(not data["qualifies_for_review"])
+
+    if args.command == "maintainer-triage-challenges":
+        from stoiceval_live.engine.challenge_triage import (
+            collect_challenge_queue,
+            render_challenge_queue_md,
+            triage_challenges_with_witness,
+        )
+
+        bindings = {}
+        queue = collect_challenge_queue(
+            args.run_meta, args.tasks_root, models_to_redact=args.redact, bindings=bindings,
+            ledger_dir=args.ledger_dir or args.out.parent / "private-issues",
+        )
+        if args.synthesize_witness:
+            wdir = args.work_dir or (args.out.parent / "challenge_witnesses")
+            queue["witness_triage"] = triage_challenges_with_witness(
+                queue, args.tasks_root, wdir, bindings=bindings,
+                plan=json.loads(args.plan.read_text()) if args.plan else None,
+            )
+        atomic_write_json(args.out, queue)
+        if args.md_out is not None:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(render_challenge_queue_md(queue), encoding="utf-8")
+        print(json.dumps({"challenge_count": queue["challenge_count"], "out": str(args.out)}))
+        return 0
+
+    if args.command in {"maintainer-plan", "maintainer-report"}:
+        if args.out.exists():
+            raise FileExistsError(args.out)
+        if args.command == "maintainer-plan":
+            data = pilot_plan(args.task_dir, args.since, args.model, args.repeats, args.limit)
+        else:
+            data = analyze_pilot(
+                json.loads(args.plan.read_text(encoding="utf-8")),
+                [load_run(path) for path in args.run_meta],
+                reviews=[json.loads(path.read_text(encoding="utf-8")) for path in args.review],
+                replays=[json.loads(path.read_text(encoding="utf-8")) for path in args.replay],
+                regrades=[json.loads(path.read_text(encoding="utf-8")) for path in args.regrade],
+            )
+            packet = data.pop("review_packet")
+            if args.review_out:
+                if args.review_out.exists() or args.review_out.resolve() == args.out.resolve():
+                    raise FileExistsError(args.review_out)
+                atomic_write_json(args.review_out, packet)
+        atomic_write_json(args.out, data)
+        print(json.dumps({
+            "plan_id": data["plan_id"], "tasks": len(data["tasks"]), "out": str(args.out),
+            "status": data.get("status", "PLANNED" if data["tasks"] else "HOLD"),
+            "verified_tasks": data.get("verified_task_count", 0),
+        }))
+        return int(not data["tasks"] or data.get("status") == "HOLD")
+
+    if args.command == "behavior-index":
+        library = BehaviorLibrary()
+        for path in args.input:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            library.include(data.get("behavior", data))
+        if args.out.exists():
+            raise FileExistsError(args.out)
+        atomic_write_json(args.out, library.export())
+        print(json.dumps({"contracts": len(library.contracts), "records": len(library.records)}))
+        return 0
+
+    if args.command in {"review-supervise", "review-smoke"}:
+        require_draft(args.packages)
+    if args.command == "review-pack-pairs":
+        require_draft(args.out)
+
+    if args.command == "review-calibrate":
+        report = calibrate_witnesses(args.packages, args.witnesses, args.timeout)
+        atomic_write_json(args.out, report)
+        return int(not report["tasks"] or any(row["status"] != "verified" for row in report["tasks"]))
+
+    if args.command == "review-freeze":
+        release = freeze_review(args.packages, args.supervision, args.probe, args.out, args.evidence, since=args.since)
+        print(json.dumps({"release_id": release["release_id"], "admitted": release["total"],
+                          "excluded": len(release["excluded"]), "out": str(args.out)}))
+        return int(not release["total"])
+
+    if args.command == "review-eval" or (args.command == "review-compare" and args.run_both):
+        if not args.exploratory:
+            manifest = json.loads((args.packages / "manifest.json").read_text(encoding="utf-8"))
+            if manifest.get("schema") != RELEASE_SCHEMA or not manifest.get("tasks") or not manifest.get("since"):
+                raise SystemExit("Run review-freeze first, or use --exploratory for an unfrozen pilot")
+
     if args.command == "review-grade":
         gt = json.loads((args.package / "ground_truth.json").read_text(encoding="utf-8"))
         verdict = ReviewVerdict.from_dict(json.loads(args.verdict.read_text(encoding="utf-8")))
         poc_ok = False
         poc_outcome: str | None = None
+        poc_res = None
         if args.verify_poc and verdict.poc_patch.strip() and verdict.poc_test_cmd.strip():
             from stoiceval_live.runtime.review_grader import verify_review_poc
 
@@ -830,7 +1309,13 @@ def main(argv: list[str] | None = None) -> int:
             poc_outcome = classify_poc_outcome(poc_res)
         elif args.verify_poc:
             poc_outcome = "no_poc"
-        grade = grade_review_verdict(verdict, gt, poc_verified=poc_ok)
+        grade = grade_review_verdict(
+            verdict,
+            gt,
+            poc_verified=poc_ok,
+            poc_detail=poc_res,
+            scoring_version=args.scoring_version,
+        )
         payload = grade.to_dict()
         if poc_outcome is not None:
             payload["poc_outcome"] = poc_outcome
@@ -866,24 +1351,24 @@ def main(argv: list[str] | None = None) -> int:
                 approved_from=args.approved_from,
                 agent_memory=agent_mem,
                 lang=args.lang,
+                scoring_version=args.scoring_version,
+                require_pairs=args.require_pairs,
                 out_path=args.out,
                 trace_dir=args.trace_dir,
                 hitl_handler=hitl_handler,
                 hitl_signoff=args.hitl_signoff,
                 token_efficient=args.token_efficient,
             )
-            print(
-                json.dumps(
-                    {
-                        "mode": report["mode"],
-                        "summary": report["summary"],
-                        "by_risk_tier": report["by_risk_tier"],
-                        "multi_agent_stats": report["multi_agent_stats"],
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                )
-            )
+            out_summary: dict[str, object] = {
+                "mode": report["mode"],
+                "scoring_version": report.get("scoring_version"),
+                "summary": report["summary"],
+                "by_risk_tier": report["by_risk_tier"],
+                "multi_agent_stats": report["multi_agent_stats"],
+            }
+            if "pair_summary" in report:
+                out_summary["pair_summary"] = report["pair_summary"]
+            print(json.dumps(out_summary, indent=2, ensure_ascii=False))
             return 0
         report = run_codex_review_eval(
             args.packages,
@@ -897,9 +1382,17 @@ def main(argv: list[str] | None = None) -> int:
             resume=args.resume,
             approved_from=args.approved_from,
             agent_memory=agent_mem,
+            scoring_version=args.scoring_version,
+            require_pairs=args.require_pairs,
             out_path=args.out,
         )
-        print(json.dumps(report["summary"], indent=2, ensure_ascii=False))
+        codex_out: dict[str, object] = {
+            "scoring_version": report.get("scoring_version"),
+            "summary": report["summary"],
+        }
+        if "pair_summary" in report:
+            codex_out["pair_summary"] = report["pair_summary"]
+        print(json.dumps(codex_out, indent=2, ensure_ascii=False))
         return 0
 
     if args.command == "review-supervise":
@@ -925,6 +1418,7 @@ def main(argv: list[str] | None = None) -> int:
             voter_models=tuple(args.voter_model or ()),
             voter_count=max(1, args.voter_count),
             label_effort=args.label_effort,
+            skeptic_model=args.skeptic_model,
         )
         print(
             json.dumps(
@@ -1001,18 +1495,17 @@ def main(argv: list[str] | None = None) -> int:
             task_ids=args.task_id or None,
             local_only=not args.include_gpu,
             timeout_sec=args.timeout,
+            scoring_version=args.scoring_version,
             out_path=args.out,
         )
-        print(
-            json.dumps(
-                {
-                    "out": str(args.out) if args.out is not None else None,
-                    "summary": report["summary"],
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-        )
+        rev_out: dict[str, object] = {
+            "out": str(args.out) if args.out is not None else None,
+            "scoring_version": report.get("scoring_version"),
+            "summary": report["summary"],
+        }
+        if "pair_summary" in report:
+            rev_out["pair_summary"] = report["pair_summary"]
+        print(json.dumps(rev_out, indent=2, ensure_ascii=False))
         return 0
 
     if args.command == "review-pack-pairs":
@@ -1095,6 +1588,7 @@ def main(argv: list[str] | None = None) -> int:
                 model=args.model,
                 effort=args.effort,
                 multi_depth=args.multi_depth,
+                scoring_version=args.scoring_version,
                 voter_count=max(1, args.voter_count),
                 max_panel_workers=max(1, args.max_panel_workers),
                 repo_profiles=load_repo_profiles(args.profiles),
@@ -1144,7 +1638,26 @@ def main(argv: list[str] | None = None) -> int:
             if args.mermaid_trace is not None and args.mermaid_trace.is_file()
             else None
         )
-        comp = compare_review_reports(base_rep, ma_rep, arbitration_report=arb_rep)
+        pricing_tbl = load_pricing_table(
+            args.pricing,
+            input_per_m=args.cost_input_per_m,
+            output_per_m=args.cost_output_per_m,
+        ) if (args.pricing or args.cost_input_per_m is not None or args.cost_output_per_m is not None) else None
+        b_reps = [base_rep] + [
+            json.loads(p.read_text(encoding="utf-8")) for p in (args.baseline_repeat or ())
+        ]
+        m_reps = [ma_rep] + [
+            json.loads(p.read_text(encoding="utf-8")) for p in (args.multi_agent_repeat or ())
+        ]
+        comp = compare_review_reports(
+            base_rep,
+            ma_rep,
+            arbitration_report=arb_rep,
+            baseline_replicates=b_reps if len(b_reps) > 1 else None,
+            multi_agent_replicates=m_reps if len(m_reps) > 1 else None,
+            expected_delta=args.expected_delta,
+            pricing_table=pricing_tbl,
+        )
         md = render_comparison_markdown(comp, mermaid_sequence=mermaid_seq)
         if args.json_out is not None:
             atomic_write_json(args.json_out, comp)
@@ -1171,6 +1684,447 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             print(md)
+        return 0
+
+    if args.command == "review-noise-floor":
+        if args.run_repeats and args.run_repeats > 0:
+            if not args.model:
+                raise SystemExit("--run-repeats requires --model")
+            _load_review_dotenv()
+            api_base = _resolve_review_api_base(args.api_base)
+            llm = OpenAICompatibleProvider(api_base=api_base)
+            agent_mem = PitfallMemoryStore(args.memory_dir) if args.memory_dir else None
+            noise = run_noise_floor_eval(
+                args.packages,
+                llm=llm,
+                model=args.model,
+                repeats=args.run_repeats,
+                effort=args.effort,
+                review_depth=args.review_depth,
+                voter_count=max(1, args.voter_count),
+                repo_profiles=load_repo_profiles(args.profiles),
+                task_ids=args.task_id or None,
+                approved_from=args.approved_from,
+                agent_memory=agent_mem,
+                verify_poc=not args.no_poc,
+                workers=args.workers,
+                resume=args.resume,
+                token_efficient=args.token_efficient,
+                scoring_version=args.scoring_version,
+                lang=args.lang,
+                expected_delta=args.expected_delta,
+                out_dir=args.out_dir,
+            )
+            print(
+                json.dumps(
+                    {
+                        "out_dir": str(args.out_dir),
+                        "verdict": noise["verdict"],
+                        "mde_95_single_run": noise["mde_95_single_run"],
+                        "decision_flip_rate": noise["decision_flip_rate"],
+                        "recommended_repeats": noise["recommended_repeats"],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0 if noise["gate_pass"] is not False else 2
+
+        if len(args.report) < 2:
+            raise SystemExit("Provide at least 2 --report files, or use --run-repeats N")
+        reps = [json.loads(p.read_text(encoding="utf-8")) for p in args.report]
+        noise = compute_noise_floor(reps, expected_delta=args.expected_delta)
+        md = render_noise_floor_markdown(noise)
+        if args.json_out is not None:
+            atomic_write_json(args.json_out, noise)
+        if args.out is not None:
+            atomic_write_text(args.out, md)
+            print(
+                json.dumps(
+                    {
+                        "out": str(args.out),
+                        "verdict": noise["verdict"],
+                        "mde_95_single_run": noise["mde_95_single_run"],
+                        "decision_flip_rate": noise["decision_flip_rate"],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(md)
+        return 0 if noise["gate_pass"] is not False else 2
+
+    if args.command == "review-diagnose":
+        if args.run_effort_ladder:
+            if not args.model:
+                raise SystemExit("--run-effort-ladder requires --model")
+            _load_review_dotenv()
+            api_base = _resolve_review_api_base(args.api_base)
+            llm = OpenAICompatibleProvider(api_base=api_base)
+            efforts = tuple(e.strip() for e in args.efforts.split(",") if e.strip())
+            diag = run_effort_ladder_diagnose(
+                args.packages,
+                llm=llm,
+                model=args.model,
+                efforts=efforts,
+                review_depth=args.review_depth,
+                voter_count=max(1, args.voter_count),
+                repo_profiles=load_repo_profiles(args.profiles),
+                task_ids=args.task_id or None,
+                approved_from=args.approved_from,
+                verify_poc=not args.no_poc,
+                workers=args.workers,
+                token_efficient=args.token_efficient,
+                scoring_version=args.scoring_version,
+                lang=args.lang,
+                out_dir=args.out_dir,
+            )
+            print(
+                json.dumps(
+                    {
+                        "out_dir": str(args.out_dir),
+                        "health": diag["health"],
+                        "finding_codes": [f["code"] for f in diag["findings"]],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
+        if not args.report:
+            raise SystemExit("Provide at least 1 --report file, or use --run-effort-ladder")
+        reps = [json.loads(p.read_text(encoding="utf-8")) for p in args.report]
+        diag = diagnose_review_reports(
+            reps,
+            labels=list(args.label or ()),
+            saturation_ceiling=args.saturation,
+            max_tie_rate=args.max_tie_rate,
+        )
+        md = render_diagnostics_markdown(diag)
+        if args.json_out is not None:
+            atomic_write_json(args.json_out, diag)
+        if args.out is not None:
+            atomic_write_text(args.out, md)
+            print(
+                json.dumps(
+                    {
+                        "out": str(args.out),
+                        "health": diag["health"],
+                        "finding_codes": [f["code"] for f in diag["findings"]],
+                        "all_fail_count": diag["all_fail_count"],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(md)
+        return 0
+
+    if args.command == "review-memory-gate":
+        if args.split_only:
+            split = split_packages_temporally(
+                args.packages,
+                train_ratio=args.train_ratio,
+                cutoff_ts=args.cutoff_ts,
+                stratify_by_repo=args.stratify_by_repo,
+                approved_from=args.approved_from,
+            )
+            if args.out is not None:
+                atomic_write_json(args.out, split)
+            print(json.dumps(split, indent=2, ensure_ascii=False))
+            return 0
+
+        mem = PitfallMemoryStore(args.memory_dir)
+        if args.audit_hygiene:
+            audit = mem.audit_hygiene(quarantine=args.quarantine)
+            if args.out is not None:
+                atomic_write_json(args.out, audit)
+            print(json.dumps(audit, indent=2, ensure_ascii=False))
+            return 0 if audit["violating_count"] == 0 else 2
+
+        if not all((args.baseline_train, args.candidate_train, args.baseline_test, args.candidate_test)):
+            raise SystemExit(
+                "Provide --baseline-train, --candidate-train, --baseline-test, --candidate-test "
+                "(or use --split-only / --audit-hygiene)"
+            )
+        gate_res = evaluate_memory_promotion(
+            memory=mem,
+            candidate_fact_ids=list(args.fact_id or ()),
+            baseline_train_report=json.loads(args.baseline_train.read_text(encoding="utf-8")),
+            candidate_train_report=json.loads(args.candidate_train.read_text(encoding="utf-8")),
+            baseline_test_report=json.loads(args.baseline_test.read_text(encoding="utf-8")),
+            candidate_test_report=json.loads(args.candidate_test.read_text(encoding="utf-8")),
+            tolerance=args.tolerance,
+            require_both_positive=not args.allow_non_regression,
+            noise_floor_mde=args.noise_mde,
+            strict_noise_gate=args.strict_noise_gate,
+            apply=not args.dry_run,
+            ledger_path=args.ledger,
+        )
+        md = render_memory_gate_markdown(gate_res)
+        if args.json_out is not None:
+            atomic_write_json(args.json_out, gate_res)
+        if args.out is not None:
+            atomic_write_text(args.out, md)
+            print(json.dumps({"out": str(args.out), "decision": gate_res["decision"], "reason": gate_res["reason"]}, indent=2))
+        else:
+            print(md)
+        return 0 if gate_res["decision"] == "PROMOTE" else 2
+
+    if args.command == "review-hillclimb-cost":
+        pricing_tbl = load_pricing_table(
+            args.pricing,
+            input_per_m=args.cost_input_per_m,
+            output_per_m=args.cost_output_per_m,
+        )
+        split_obj = (
+            json.loads(args.split.read_text(encoding="utf-8"))
+            if args.split is not None and args.split.is_file()
+            else None
+        )
+        if args.run_live:
+            if not args.model:
+                raise SystemExit("--run-live requires --model")
+            _load_review_dotenv()
+            api_base = _resolve_review_api_base(args.api_base)
+            llm = OpenAICompatibleProvider(api_base=api_base)
+            ladder = tuple(m.strip() for m in args.model_ladder.split(",") if m.strip())
+            res = run_cost_hillclimb(
+                args.packages,
+                start_config=ReviewAgentConfig(
+                    model=args.model,
+                    effort=args.effort,
+                    review_depth=args.review_depth,
+                    voter_count=max(1, args.voter_count),
+                    token_efficient=args.token_efficient,
+                ),
+                split=split_obj,
+                train_ratio=args.train_ratio,
+                model_ladder=ladder,
+                max_steps=args.max_steps,
+                stagnation_limit=args.stagnation_limit,
+                max_score_drop=args.max_score_drop,
+                max_fp_increase=args.max_fp_increase,
+                pricing_table=pricing_tbl,
+                llm=llm,
+                repo_profiles=load_repo_profiles(args.profiles),
+                approved_from=args.approved_from,
+                verify_poc=not args.no_poc,
+                workers=args.workers,
+                scoring_version=args.scoring_version,
+                lang=args.lang,
+                out_dir=args.out_dir,
+                ledger_path=args.ledger,
+            )
+            print(
+                json.dumps(
+                    {
+                        "out_dir": str(args.out_dir),
+                        "stopped_reason": res["stopped_reason"],
+                        "best_config": res["best_config"],
+                        "frontier_count": len(res["frontier"]),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
+        if not args.report:
+            raise SystemExit("Provide at least 1 --report (path or label=path), or use --run-live")
+        labeled: list[tuple[str, dict[str, Any]]] = []
+        for raw in args.report:
+            if "=" in raw:
+                lbl, path_str = raw.split("=", 1)
+            else:
+                p = Path(raw)
+                lbl, path_str = p.stem, raw
+            labeled.append((lbl.strip(), json.loads(Path(path_str).read_text(encoding="utf-8"))))
+        pareto = analyze_cost_pareto(labeled, split=split_obj, pricing_table=pricing_tbl)
+        md = render_cost_pareto_markdown(pareto)
+        if args.json_out is not None:
+            atomic_write_json(args.json_out, pareto)
+        if args.out is not None:
+            atomic_write_text(args.out, md)
+            print(json.dumps({"out": str(args.out), "frontier_labels": [f["label"] for f in pareto["frontier"]]}, indent=2))
+        else:
+            print(md)
+        return 0
+
+    if args.command == "discovery-collect":
+        from stoiceval_live.sidecar.upstream_discovery import collect_discoveries
+
+        res = collect_discoveries(
+            list(args.report),
+            args.packages,
+            args.out,
+            include_all_verified_blocks=args.include_all_verified_blocks,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "discovery-collect-maintainer":
+        from stoiceval_live.sidecar.upstream_discovery import collect_maintainer_discoveries
+
+        poc_map = json.loads(args.poc_map.read_text(encoding="utf-8"))
+        res = collect_maintainer_discoveries(
+            list(args.grade_json),
+            list(args.task_dir),
+            args.out,
+            poc_map=poc_map,
+            source_model=args.source_model,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "discovery-dedup":
+        from stoiceval_live.sidecar.upstream_discovery import dedup_discoveries
+
+        res = dedup_discoveries(
+            args.store,
+            discovery_ids=args.discovery_id or None,
+        )
+        print(
+            json.dumps(
+                {
+                    "total": res["total"],
+                    "duplicates_found": res["duplicates_found"],
+                    "clean": res["clean"],
+                    "matches": [
+                        {
+                            "discovery_id": r["discovery_id"],
+                            "duplicate_found": r["duplicate_found"],
+                            "matched_issue": r.get("matched_issue"),
+                        }
+                        for r in res["results"]
+                    ],
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if args.command == "discovery-verify-head":
+        from stoiceval_live.runtime.review_grader import WSL2GpuRunner
+        from stoiceval_live.sidecar.upstream_discovery import verify_discoveries_on_head
+
+        checkouts: dict[str, Path] = {}
+        for spec in args.repo_checkout:
+            if "=" not in spec:
+                raise SystemExit(f"Invalid --repo-checkout '{spec}': expected 'owner/repo=/path'")
+            r_name, r_path = spec.split("=", 1)
+            checkouts[r_name.strip()] = Path(r_path.strip())
+        ssh_target = args.remote_ssh_target or os.environ.get("STOICEVAL_GPU_SSH_TARGET")
+        remote_runner = (
+            WSL2GpuRunner(
+                ssh_target=ssh_target,
+                wsl_distro=args.remote_wsl_distro,
+                remote_venv=args.remote_venv,
+                timeout_sec=max(args.timeout, 420),
+            )
+            if ssh_target
+            else None
+        )
+        res = verify_discoveries_on_head(
+            args.store,
+            discovery_ids=args.discovery_id or None,
+            repos_cache=args.repos_cache,
+            repo_checkouts=checkouts or None,
+            timeout_sec=args.timeout,
+            remote_runner=remote_runner,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "discovery-review":
+        from stoiceval_live.adapters.llm import GeminiStudioProvider
+        from stoiceval_live.sidecar.upstream_discovery import review_discoveries
+
+        _load_review_dotenv()
+        chosen_model = args.model or (
+            GeminiStudioProvider.DEFAULT_MODEL if args.provider == "gemini" else _resolve_review_model(None)
+        )
+        use_gemini = args.provider == "gemini" or (args.provider == "auto" and str(chosen_model).startswith("gemini-"))
+        llm = (
+            GeminiStudioProvider(api_base=args.api_base)
+            if use_gemini
+            else OpenAICompatibleProvider(api_base=_resolve_review_api_base(args.api_base))
+        )
+        res = review_discoveries(
+            args.store,
+            discovery_ids=args.discovery_id or None,
+            llm=llm,
+            model=chosen_model,
+            effort=args.effort,
+            check_duplicates=not args.no_duplicate_check,
+            include_already_fixed=args.include_already_fixed,
+            timeout_sec=args.timeout,
+            lang=args.lang,
+        )
+        print(json.dumps({"total": res["total"], "counts": res["counts"]}, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "discovery-publish":
+        from stoiceval_live.sidecar.upstream_discovery import publish_discovery_issue
+
+        res = publish_discovery_issue(
+            args.store,
+            args.discovery_id,
+            dry_run=not args.confirm_publish,
+            confirm_publish=args.confirm_publish,
+            allow_needs_human=args.allow_needs_human,
+            check_duplicates=not args.skip_duplicate_check,
+            target_repo=args.target_repo,
+            labels=list(args.label or []),
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "discovery-status":
+        from stoiceval_live.sidecar.upstream_discovery import load_discovery_index
+
+        idx = load_discovery_index(args.store)
+        print(json.dumps(idx, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "discovery-send-jules":
+        from stoiceval_live.sidecar.upstream_discovery import send_discovery_to_jules
+
+        res = send_discovery_to_jules(
+            args.store,
+            args.discovery_id,
+            fork_owner=args.fork_owner,
+            target_repo=args.target_repo,
+            dry_run=not args.confirm_send,
+            confirm_send=args.confirm_send,
+            allow_needs_human=args.allow_needs_human,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "discovery-pull-jules":
+        from stoiceval_live.sidecar.upstream_discovery import pull_jules_result
+
+        res = pull_jules_result(
+            args.store,
+            args.discovery_id,
+            session_id=args.session_id,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "discovery-experience":
+        from stoiceval_live.sidecar.upstream_discovery import (
+            backfill_experience_ledger,
+            rebuild_experience_summary,
+        )
+
+        res = backfill_experience_ledger(args.store) if args.rebuild else rebuild_experience_summary(args.store)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
 
     return 1

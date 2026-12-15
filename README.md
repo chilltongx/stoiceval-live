@@ -83,8 +83,9 @@ flowchart TB
     GH --> RMine["Track 2: 4-Class PR Review Miner + Anchor Severity"]
     RMine --> RPack["History-Carved Blind Packager + Fix-Pairs"]
     RPack --> RSup["review-supervise + review-probe + review-smoke"]
-    RSup --> REval["Blind Review Eval (Codex / Multi-Agent Finder+Voter)"]
-    REval --> RGrade["v3 Grader + PoC Sandbox (Local / WSL2 GPU)"]
+    RSup --> RFreeze["review-calibrate + meta-evaluation + review-freeze"]
+    RFreeze --> REval["Blind Review Eval (Codex / Multi-Agent Finder+Voter)"]
+    REval --> RGrade["v5 Grader + Base / PR / Repair replay"]
     RGrade --> RCmp["review-arbitrate + review-compare (Bootstrap CI)"]
 
     Panel["Unified Multi-Agent Panel (quick / standard / deep)"] -.-> Review
@@ -113,7 +114,7 @@ flowchart TB
 - **4-Class Mining & Severity Pre-Grading (`select/review_miner.py`, `select/anchor_severity.py`)**: Extracts `merge_ready`, `request_changes`, `reject`, and `reverted` snapshots with deterministic anchor severity classification (`defect`, `nit`, `test_coverage`, `policy`, `preference`, `question`).
 - **Blind Packaging & Fix-Pairs (`package/review_packager.py`)**: Carves history at `snapshot_ts`, strips `.git`, `@mentions`, and GitHub PR/issue URLs, and builds `after-fix` counterparts (`review-pack-pairs`).
 - **Pre-Freeze Curation & Latent-Defect Probe (`supervision/review_gates.py`, `supervision/review_probe.py`)**: Filters label noise (`review-supervise`), runs CPU environment smoke checks (`review-smoke`), and quarantines `merge_ready` tasks with PoC-verified latent bugs (`review-probe`).
-- **v3 Grading, PoC Verification & Comparison (`runtime/review_grader.py`, `engine/review_compare.py`)**: Executes PoC patches locally or over SSH via `WSL2GpuRunner`, supports zero-token offline `review-reverify`, and computes paired bootstrap 95% CIs and `after-fix` pair discrimination rates (`review-compare`).
+- **v5 Three-state Grading, PoC Verification & Comparison (`runtime/review_grader.py`, `engine/review_compare.py`)**: Executes PoC patches locally or over SSH via `WSL2GpuRunner`, supports zero-token offline `review-reverify`, and computes paired bootstrap 95% CIs and `after-fix` pair discrimination rates (`review-compare`).
 
 ### 4. Unified Multi-Agent Panel, Protocol Bus & HITL
 - **Risk-Tiered Multi-Agent Panel (`supervision/multi_agent.py`)**: Routes tasks to `quick`, `standard`, or `deep` tiers; runs parallel specialized `FinderLens` agents, deduplicates findings, applies independent `Voter` quorum denoising, and supports `--token-efficient` security-lens gating and hunk-scoped slicing.
@@ -125,6 +126,8 @@ flowchart TB
 ## Quickstart
 
 ### 1. Install
+
+[Sandbox v2](SANDBOX.md) covers offline checks, deadline submissions, grade revisions, and memory isolation. Use `stoiceval-live sandbox-audit` to reconcile saved runs without invoking a model.
 
 Requires **Python 3.11+**. The core package has **zero mandatory third-party dependencies** (pure Python stdlib).
 
@@ -200,20 +203,26 @@ stoiceval-live export-harbor .stoiceval/out/tasks/click-3021/<fingerprint>/relea
 
 ### 5. Track 2 (Maintainer PR Review) Commands
 
+Official runs require the [v5 release gates](MAINTAINER.md). Set `LIVE_SINCE` to a timezone-aware cutoff and prepare trusted curator witnesses. Re-run supervision after any revision.
+
+For unexpected regressions, follow the [counterexample review procedure](MAINTAINER.md#6-标准答案之外的回归). Keep the original delivery score for diagnosis. If the reference release fails a confirmed public invariant, withhold that task across all models and record the validated finding separately.
+
 ```bash
 # Mine, blind-pack, smoke-test, supervise, and probe
 stoiceval-live review-mine --repo pytest-dev/pytest --repo astral-sh/ruff --per-repo 10 --out .stoiceval/review-candidates.json
-stoiceval-live review-pack --candidates .stoiceval/review-candidates.json --out .stoiceval/review-packages
+stoiceval-live review-pack --candidates .stoiceval/review-candidates.json --out .stoiceval/review-packages --with-after-fix
 stoiceval-live review-smoke --packages .stoiceval/review-packages --out .stoiceval/review-smoke.json
-stoiceval-live review-supervise --packages .stoiceval/review-packages --multi-agent --apply-revisions --out .stoiceval/review-supervision.json
+stoiceval-live review-supervise --packages .stoiceval/review-packages --multi-agent --out .stoiceval/review-supervision.json
 stoiceval-live review-probe --packages .stoiceval/review-packages --approved-from .stoiceval/review-supervision.json --model gpt-4.1 --out .stoiceval/review-probe.json
+stoiceval-live review-calibrate --packages .stoiceval/review-packages --witnesses .stoiceval/witnesses.json --out .stoiceval/evidence.json
+stoiceval-live review-freeze --packages .stoiceval/review-packages --supervision .stoiceval/review-supervision.json --probe .stoiceval/review-probe.json --evidence .stoiceval/evidence.json --since "$LIVE_SINCE" --out .stoiceval/frozen-v5
 
 # Evaluate (single Codex CLI or multi-agent Finder+Voter panel) and compare
-stoiceval-live review-eval --packages .stoiceval/review-packages --mode multi-agent --model gpt-4.1 --token-efficient --trace-dir .stoiceval/traces --out .stoiceval/eval-multi.json
-stoiceval-live review-compare --run-both --packages .stoiceval/review-packages --model gpt-4.1 --out-dir .stoiceval/compare
+stoiceval-live review-eval --packages .stoiceval/frozen-v5 --mode multi-agent --model gpt-4.1 --token-efficient --trace-dir .stoiceval/traces --out .stoiceval/eval-multi.json
+stoiceval-live review-compare --run-both --packages .stoiceval/frozen-v5 --model gpt-4.1 --out-dir .stoiceval/compare
 
 # Offline zero-token PoC re-verification, protocol trace Mermaid export, and HITL resume
-stoiceval-live review-reverify --packages .stoiceval/review-packages --report .stoiceval/eval-multi.json --out .stoiceval/reverify.json
+stoiceval-live review-reverify --packages .stoiceval/frozen-v5 --report .stoiceval/eval-multi.json --out .stoiceval/reverify.json
 stoiceval-live review-trace --trace .stoiceval/traces/<task>.messages.jsonl --mermaid-out .stoiceval/traces/sequence.md
 stoiceval-live review-resume --checkpoint .stoiceval/hitl-checkpoints/<task>.json --action confirm_blocking
 ```

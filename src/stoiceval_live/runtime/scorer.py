@@ -231,9 +231,9 @@ def compute_stratified_score(
     # Layer 1: P2P Regression Gate
     if p2p_total == 0:
         p2p_passed = 0
-        p2p_pass_rate = 1.0
-        p2p_gate_passed = True
-        p2p_penalty = 1.0
+        p2p_pass_rate = 0.0
+        p2p_gate_passed = False
+        p2p_penalty = 0.0
     else:
         if outcomes:
             p2p_passed = sum(1 for c in p2p_checks if outcomes.get(c) == "pass")
@@ -290,7 +290,9 @@ def compute_stratified_score(
     strict_resolve = 1 if (p2p_gate_passed and all_f2p_passed and non_functional_passed) else 0
 
     gate_failed: str | None = None
-    if not p2p_gate_passed:
+    if not p2p_total:
+        gate_failed = "layer1_missing_p2p_coverage"
+    elif not p2p_gate_passed:
         gate_failed = f"layer1_p2p_regression ({p2p_passed}/{p2p_total} P2P passed)"
     elif not non_functional_passed:
         gate_failed = f"layer2_non_functional ({non_func_passed}/{non_func_total} passed)"

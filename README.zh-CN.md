@@ -83,8 +83,9 @@ flowchart TB
     GH --> RMine["Track 2：4类 PR 审稿挖掘 + 锚点严重度预分级"]
     RMine --> RPack["历史切割盲审打包 + 修复前后配对"]
     RPack --> RSup["review-supervise + review-probe + review-smoke"]
-    RSup --> REval["盲审评测 (Codex / 多 Agent Finder+Voter 面板)"]
-    REval --> RGrade["v3 评分器 + PoC 沙箱复验 (本地 / WSL2 GPU)"]
+    RSup --> RFreeze["review-calibrate + 反例验收 + review-freeze"]
+    RFreeze --> REval["盲审评测 (Codex / 多 Agent Finder+Voter 面板)"]
+    REval --> RGrade["v5 评分器 + 基线 / PR / 修复对照复验"]
     RGrade --> RCmp["review-arbitrate + review-compare (Bootstrap 显著性)"]
 
     Panel["统一多 Agent 面板 (quick / standard / deep)"] -.-> Review
@@ -112,7 +113,7 @@ flowchart TB
 - **4 类样本挖掘与确定性严重度分级（`select/review_miner.py`, `select/anchor_severity.py`）**：提取 `merge_ready`、`request_changes`、`reject`、`reverted` 快照，预过滤纯排版/覆盖率建议等低价值锚点。
 - **历史切割盲审打包与配对（`package/review_packager.py`）**：按 `snapshot_ts` 切割历史，彻底剥离 `.git`、`@mention` 与 GitHub 链接，支持生成 `after-fix` 对照组（`review-pack-pairs`）。
 - **题面质检、冒烟与潜在缺陷探针（`supervision/review_gates.py`, `supervision/review_probe.py`）**：`review-supervise` 清洗题面与标签，`review-smoke` 验证环境可用性，`review-probe` 在冻结前隔离隐藏可复现缺陷的 `merge_ready` 样本。
-- **v3 评分、PoC 沙箱复验与对比报告（`runtime/review_grader.py`, `engine/review_compare.py`）**：支持本地与远程 SSH `WSL2GpuRunner` 验证 PoC、零 Token 离线 `review-reverify`，以及带 Bootstrap 95% CI 的 `review-compare`。
+- **v5 三状态评分、PoC 复验与对比报告（`runtime/review_grader.py`, `engine/review_compare.py`）**：支持本地与远程 SSH `WSL2GpuRunner` 验证 PoC、零 Token 离线 `review-reverify`，以及带 Bootstrap 95% CI 的 `review-compare`。
 
 ### 4. 统一多 Agent 审校面板、FIPA-ACL 协议与 HITL
 - **风险分层多 Agent 面板（`supervision/multi_agent.py`）**：自动按风险分流至 `quick` / `standard` / `deep`，并行多视角 Finder 检出 + 去重 + 独立 Voter 法定人数去噪，支持 `--token-efficient` 安全视角门控与 Hunk 切片。
@@ -122,6 +123,8 @@ flowchart TB
 ---
 
 ## 快速开始
+
+[沙箱 v2](SANDBOX.md) 说明离线预检、截止提交、复判和经验隔离。用 `stoiceval-live sandbox-audit` 离线核对运行回执。
 
 ### 1. 安装
 
@@ -188,22 +191,40 @@ stoiceval-live export-harbor .stoiceval/out/tasks/click-3021/<fingerprint>/relea
 
 ### 5. Track 2（PR Review 审稿赛道）常用命令
 
+正式评测使用 [V5 制题与验收流程](MAINTAINER.md)。先设置带时区的 `LIVE_SINCE`，准备仅供出题者使用的三状态复现用例。改写过的题面须重新审核，不能自动批准。
+
+发现参考答案之外的回归时，按[反例复验与裁决流程](MAINTAINER.md#6-标准答案之外的回归)核对公开契约和独立测试。原始交付分保留作诊断。若反例推翻参考发布，所有模型的同题成绩一并暂停，已核实的发现单独记录。
+
 ```bash
 # 挖掘、盲审打包、环境冒烟、质检监督与潜在缺陷探针
 stoiceval-live review-mine --repo pytest-dev/pytest --repo astral-sh/ruff --per-repo 10 --out .stoiceval/review-candidates.json
-stoiceval-live review-pack --candidates .stoiceval/review-candidates.json --out .stoiceval/review-packages
+stoiceval-live review-pack --candidates .stoiceval/review-candidates.json --out .stoiceval/review-packages --with-after-fix
 stoiceval-live review-smoke --packages .stoiceval/review-packages --out .stoiceval/review-smoke.json
-stoiceval-live review-supervise --packages .stoiceval/review-packages --multi-agent --apply-revisions --out .stoiceval/review-supervision.json
+stoiceval-live review-supervise --packages .stoiceval/review-packages --multi-agent --out .stoiceval/review-supervision.json
 stoiceval-live review-probe --packages .stoiceval/review-packages --approved-from .stoiceval/review-supervision.json --model gpt-4.1 --out .stoiceval/review-probe.json
+stoiceval-live review-calibrate --packages .stoiceval/review-packages --witnesses .stoiceval/witnesses.json --out .stoiceval/evidence.json
+stoiceval-live review-freeze --packages .stoiceval/review-packages --supervision .stoiceval/review-supervision.json --probe .stoiceval/review-probe.json --evidence .stoiceval/evidence.json --since "$LIVE_SINCE" --out .stoiceval/frozen-v5
 
 # 运行多 Agent 盲审并生成 Single vs Multi 对比报告
-stoiceval-live review-eval --packages .stoiceval/review-packages --mode multi-agent --model gpt-4.1 --token-efficient --trace-dir .stoiceval/traces --out .stoiceval/eval-multi.json
-stoiceval-live review-compare --run-both --packages .stoiceval/review-packages --model gpt-4.1 --out-dir .stoiceval/compare
+stoiceval-live review-eval --packages .stoiceval/frozen-v5 --mode multi-agent --model gpt-4.1 --token-efficient --trace-dir .stoiceval/traces --out .stoiceval/eval-multi.json
+stoiceval-live review-compare --run-both --packages .stoiceval/frozen-v5 --model gpt-4.1 --out-dir .stoiceval/compare
 
 # 离线零 Token PoC 复验、协议 Mermaid 导出与 HITL 断点续审
-stoiceval-live review-reverify --packages .stoiceval/review-packages --report .stoiceval/eval-multi.json --out .stoiceval/reverify.json
+stoiceval-live review-reverify --packages .stoiceval/frozen-v5 --report .stoiceval/eval-multi.json --out .stoiceval/reverify.json
 stoiceval-live review-trace --trace .stoiceval/traces/<task>.messages.jsonl --mermaid-out .stoiceval/traces/sequence.md
 stoiceval-live review-resume --checkpoint .stoiceval/hitl-checkpoints/<task>.json --action confirm_blocking
+```
+
+#### 可选在线支路：Upstream Discovery Sidecar（`discovery-*`）
+与离线主干评测完全解耦，仅从已保存的 `review-eval` / `review-probe` 报告中收集经 PoC 实锤的潜藏回归，联网复核上游最新 `HEAD`、由独立 Reviewer Agent 查重并起草 Issue，默认以 `dry-run` 预览后才可通过 `gh` 推送：
+
+```bash
+stoiceval-live discovery-collect --report .stoiceval/eval-v2.json --packages .stoiceval/review-packages --out .stoiceval/upstream-discoveries
+stoiceval-live discovery-dedup --store .stoiceval/upstream-discoveries
+stoiceval-live discovery-verify-head --store .stoiceval/upstream-discoveries
+stoiceval-live discovery-review --store .stoiceval/upstream-discoveries --model gpt-4.1
+stoiceval-live discovery-publish --store .stoiceval/upstream-discoveries --discovery-id <id>            # 默认 dry-run 预览
+stoiceval-live discovery-publish --store .stoiceval/upstream-discoveries --discovery-id <id> --confirm-publish
 ```
 
 ---

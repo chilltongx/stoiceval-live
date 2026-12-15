@@ -18,6 +18,7 @@ from stoiceval_live.engine.review_pipeline import (
     build_blind_review_prompt,
     codex_blind_review,
 )
+from stoiceval_live.engine.review_release import package_digest
 from stoiceval_live.memory.pitfall_memory import PitfallMemoryStore
 from stoiceval_live.runtime.review_grader import classify_poc_outcome, ReviewVerdict
 from stoiceval_live.utils import atomic_write_json
@@ -85,11 +86,20 @@ def probe_latent_defects(
             return {"task_id": tid, "label": label, "status": "error", "error": str(res.get("error"))}
         verdict = ReviewVerdict.from_dict(res["verdict"])
         outcome = classify_poc_outcome(res.get("poc_detail"))
-        status = "quarantined" if outcome == "verified" else "clean_after_probe"
+        if outcome == "verified" or res.get("poc_verified"):
+            status = "quarantined"
+        elif outcome in {"env_error", "timeout", "patch_apply_failed", "pr_invalid_failure", "control_error"}:
+            status = "error"
+        elif (verdict.decision != "merge_ready" or verdict.issues or verdict.poc_patch.strip()
+              or verdict.poc_test_cmd.strip() or outcome != "no_poc"):
+            status = "needs_review"
+        else:
+            status = "clean_after_probe"
         row: dict[str, Any] = {
             "task_id": tid,
             "label": label,
             "status": status,
+            "package_digest": package_digest(pkg_dir),
             "decision": verdict.decision,
             "poc_outcome": outcome,
             "verdict": res["verdict"],
@@ -111,35 +121,45 @@ def probe_latent_defects(
             row["distilled_fact_id"] = fact["id"] if fact else None
         return row
 
+    def _checked(entry: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return _run_one(entry)
+        except Exception as exc:
+            return {"task_id": entry["task_id"], "label": entry.get("label"), "status": "error", "error": str(exc)}
+
     results: dict[str, dict[str, Any]] = {}
     if workers > 1 and len(entries) > 1:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = {pool.submit(_run_one, e): e["task_id"] for e in entries}
+            futs = {pool.submit(_checked, e): e["task_id"] for e in entries}
             for fut in as_completed(futs):
                 row = fut.result()
                 results[row["task_id"]] = row
     else:
         for e in entries:
-            row = _run_one(e)
+            row = _checked(e)
             results[row["task_id"]] = row
 
     ordered = [results[e["task_id"]] for e in entries]
     quarantined = [r for r in ordered if r["status"] == "quarantined"]
     counts = {
         "total": len(ordered),
-        "probed": sum(1 for r in ordered if r["status"] in {"quarantined", "clean_after_probe", "error"}),
+        "probed": sum(1 for r in ordered if r["status"] != "skipped_label"),
+        "needs_review": sum(1 for r in ordered if r["status"] == "needs_review"),
         "quarantined": len(quarantined),
         "clean_after_probe": sum(1 for r in ordered if r["status"] == "clean_after_probe"),
         "error": sum(1 for r in ordered if r["status"] == "error"),
         "skipped_label": sum(1 for r in ordered if r["status"] == "skipped_label"),
     }
-    quarantined_ids = {r["task_id"] for r in quarantined}
     report = {
         "model": model,
         "effort": effort,
         "labels": list(labels),
         "counts": counts,
-        "approved_task_ids": [r["task_id"] for r in ordered if r["task_id"] not in quarantined_ids],
+        "approved_task_ids": [
+            row["task_id"] for row in ordered
+            if row["status"] == "clean_after_probe"
+            or (row["status"] == "skipped_label" and row["label"] != "merge_ready")
+        ],
         "quarantined": [
             {"task_id": r["task_id"], "verdict": r["verdict"], "poc_detail": r["poc_detail"]}
             for r in quarantined

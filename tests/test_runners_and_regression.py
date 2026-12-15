@@ -350,3 +350,35 @@ def test_apply_candidate_patch_handles_crlf_target_with_lf_patch(tmp_path: Path)
     applied = _apply_candidate_patch({"source_glob": "pkg/**"}, patch, work)
     assert applied.returncode == 0, applied.stderr
     assert "return 'new'" in target.read_text(encoding="utf-8")
+
+
+def test_is_missing_repo_symbol_error_scopes_to_repo_packages() -> None:
+    from stoiceval_live.runtime.verifier import is_missing_repo_symbol_error
+
+    meta = {
+        "repo": "marimo-team/marimo",
+        "source_paths": ["marimo/_core/backend.py"],
+    }
+    # Repo-owned missing symbol -> treated as real collection-time FAIL
+    assert (
+        is_missing_repo_symbol_error(
+            "ImportError: cannot import name 'Displayed' from 'marimo._core.backend'",
+            meta,
+        )
+        == "cannot import name 'Displayed' from 'marimo._core.backend'"
+    )
+    assert (
+        is_missing_repo_symbol_error(
+            "ModuleNotFoundError: No module named 'marimo._server.host.restore'",
+            meta,
+        )
+        == "No module named 'marimo._server.host.restore'"
+    )
+    # Third-party missing dependency -> must remain NOT_EVALUATED (None)
+    assert (
+        is_missing_repo_symbol_error(
+            "ModuleNotFoundError: No module named 'pandas'",
+            meta,
+        )
+        is None
+    )

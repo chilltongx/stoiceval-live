@@ -619,6 +619,18 @@ _COMMON_IDENTIFIERS = frozenset(
         "line", "lines", "error", "response", "request", "config", "model",
         "client", "test", "main", "init", "setup", "close", "start", "stop",
         "parse", "format", "render", "build", "check", "match", "apply",
+        "compile", "execute", "transform", "resolve", "validate", "serialize",
+        "deserialize", "normalize", "evaluate", "extract", "convert", "handle",
+        "process", "create", "update", "delete", "remove", "insert", "merge",
+        "split", "filter", "select", "query", "encode", "decode", "fetch",
+        "write", "clean", "flush", "reset", "state", "context", "option",
+        "options", "schema", "table", "column", "token", "tokens", "node",
+        "nodes", "graph", "cache", "index", "entry", "output", "input",
+        "field", "fields", "param", "params", "header", "headers", "status",
+        "record", "event", "stream", "batch", "chunk", "frame", "message",
+        "messages", "session", "server", "worker", "runner", "handler",
+        "parser", "lexer", "dialect", "engine", "planner", "builder",
+        "helper", "wrapper", "manager", "store", "queue", "stack", "buffer",
     }
 )
 

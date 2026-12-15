@@ -26,7 +26,9 @@ import urllib.request
 from stoiceval_live.select.anchor_severity import (
     assign_label_tier,
     classify_anchor_severity,
+    classify_non_technical_reason,
     is_ai_generated,
+    is_technical_defect,
 )
 
 MAINTAINER_ASSOCS: frozenset[str] = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
@@ -72,10 +74,46 @@ SGLANG_4090_BODY_EXCLUDE_RE = re.compile(
 
 REVERT_TITLE_RE = re.compile(r'^revert\s+"(.+)"', re.IGNORECASE)
 PR_NUM_RE = re.compile(r"#(\d+)")
+# Legacy closure filter (default mining path; unchanged for v2/v3 reproducibility).
 NON_TECH_CLOSE_RE = re.compile(
     r"\b(duplicate|superseded|stale|closing due to inactivity)\b",
     re.IGNORECASE,
 )
+
+# Expanded closure filter for `technical_only` mining. Matches are exempted when the review
+# also carries technical defect evidence (see `_is_non_technical_review`).
+TECHNICAL_ONLY_NON_TECH_CLOSE_RE = re.compile(
+    r"(\bduplicate\b|\bsuperseded\b|\bstale\b|closing (as )?(stale|due to inactivity)|"
+    r"out of scope|\broadmap\b|\bwon'?t ?fix\b|not planned|no plans to|already (fixed|addressed)|"
+    r"\babandoned\b|not a priority|don'?t want to support|do not want to support)",
+    re.IGNORECASE,
+)
+
+
+def _is_non_technical_review(body: str, *, technical_only: bool) -> bool:
+    text = (body or "").strip()
+    if not technical_only:
+        return bool(NON_TECH_CLOSE_RE.search(text))
+    return bool(TECHNICAL_ONLY_NON_TECH_CLOSE_RE.search(text)) and not is_technical_defect(text)
+
+
+def _tier_severities(anchors: list[ReviewAnchor], *, technical_only: bool) -> list[str]:
+    """Severities fed to `assign_label_tier`; technical-only re-checks `defect` with high precision."""
+    if not technical_only:
+        return [a.severity for a in anchors]
+    return [
+        "defect"
+        if is_technical_defect(a.summary)
+        else ("unknown" if a.severity == "defect" else a.severity)
+        for a in anchors
+    ]
+
+TECHNICAL_ONLY_CLASS_RATIOS: dict[str, float] = {
+    "reverted": 0.25,
+    "request_changes": 0.35,
+    "reject": 0.15,
+    "merge_ready": 0.25,
+}
 
 PR_REVIEW_FIELDS = """
         number
@@ -210,8 +248,9 @@ class ReviewSnapshotCandidate:
     label_tier: str = ""
     context_anchors: list[ReviewAnchor] = field(default_factory=list)
     followup_pr: int | None = None
-    last_edited_at: str = ""
+    last_edited_at: str | None = None
     body_edited_after_snapshot: bool = False
+    repair_support: dict[str, dict[str, str]] = field(default_factory=dict)
 
     @property
     def task_id(self) -> str:
@@ -553,6 +592,7 @@ def classify_pr_candidates(
     min_churn: int = 15,
     dropped: list[dict[str, Any]] | None = None,
     hardware_filter: bool = True,
+    technical_only: bool = False,
 ) -> tuple[list[ReviewSnapshotCandidate], dict[str, int]]:
     """Classify raw GraphQL PR nodes into clean 4-class decision snapshots."""
     norm_repo = repo.strip().lower()
@@ -565,6 +605,7 @@ def classify_pr_candidates(
         "reject": 0,
         "reverted": 0,
         "filtered_trivial_label": 0,
+        "filtered_non_technical": 0,
         "followup_fixed": 0,
     }
 
@@ -675,7 +716,7 @@ def classify_pr_candidates(
                     revert_pr_number=rev_num,
                     revert_title=rev_title,
                     label_rule="revert_pr",
-                    last_edited_at=str(pr.get("lastEditedAt") or ""),
+                    last_edited_at=str(pr["lastEditedAt"] or "") if "lastEditedAt" in pr else None,
                 )
             )
             stats["reverted"] += 1
@@ -683,7 +724,7 @@ def classify_pr_candidates(
 
         # 2. Merged PRs -> Request Changes (early defective snapshot) or Merge-ready
         if state == "MERGED":
-            last_edited = str(pr.get("lastEditedAt") or "")
+            last_edited = str(pr["lastEditedAt"] or "") if "lastEditedAt" in pr else None
             selection = _select_rc_snapshot(maint_reviews, anchors, anchor_times, head_sha)
             snap_anchors: list[ReviewAnchor] = selection[2] if selection else []
             has_file_anchor = any(a.path for a in snap_anchors)
@@ -709,10 +750,18 @@ def classify_pr_candidates(
                     last_edited_at=last_edited,
                     body_edited_after_snapshot=bool(last_edited and str(rc_ts) and last_edited > str(rc_ts)),
                 )
-                cand.label_tier = assign_label_tier("request_changes", [a.severity for a in snap_anchors])
+                cand.label_tier = assign_label_tier(
+                    "request_changes",
+                    _tier_severities(snap_anchors, technical_only=technical_only),
+                    technical_only=technical_only,
+                )
                 if cand.label_tier == "drop":
-                    stats["filtered_trivial_label"] += 1
-                    _note_drop(num, "trivial_label:request_changes", snap_anchors, label_rule=rc_rule)
+                    if technical_only:
+                        stats["filtered_non_technical"] += 1
+                        _note_drop(num, "non_technical_only:request_changes", snap_anchors, label_rule=rc_rule)
+                    else:
+                        stats["filtered_trivial_label"] += 1
+                        _note_drop(num, "trivial_label:request_changes", snap_anchors, label_rule=rc_rule)
                     continue
                 candidates.append(cand)
                 stats["request_changes"] += 1
@@ -765,8 +814,18 @@ def classify_pr_candidates(
                 r
                 for r in maint_reviews
                 if len((r.get("body") or "").strip()) >= 25
-                and not NON_TECH_CLOSE_RE.search((r.get("body") or "").strip())
+                and not _is_non_technical_review(str(r.get("body") or ""), technical_only=technical_only)
             ]
+            if technical_only and not (has_file_anchor or substantive_reviews):
+                non_tech_reasons = [
+                    r_reason
+                    for r in maint_reviews
+                    if (r_reason := classify_non_technical_reason(str(r.get("body") or "")))
+                ]
+                if non_tech_reasons:
+                    stats["filtered_non_technical"] += 1
+                    _note_drop(num, f"non_technical_close:{non_tech_reasons[0]}")
+                continue
             if has_file_anchor or substantive_reviews:
                 extra_anchors = list(anchors)
                 if not extra_anchors:
@@ -783,7 +842,7 @@ def classify_pr_candidates(
                         )
                         break
                 closed_ts = pr.get("closedAt") or head_ts
-                last_edited = str(pr.get("lastEditedAt") or "")
+                last_edited = str(pr["lastEditedAt"] or "") if "lastEditedAt" in pr else None
                 cand = ReviewSnapshotCandidate(
                     repo=norm_repo,
                     pr_number=num,
@@ -802,10 +861,33 @@ def classify_pr_candidates(
                     last_edited_at=last_edited,
                     body_edited_after_snapshot=bool(last_edited and last_edited > str(closed_ts)),
                 )
-                cand.label_tier = assign_label_tier("reject", [a.severity for a in extra_anchors])
+                if technical_only:
+                    non_tech_reasons = [
+                        r_reason
+                        for r in maint_reviews
+                        if (r_reason := classify_non_technical_reason(str(r.get("body") or "")))
+                    ]
+                    has_defect_anchor = any(is_technical_defect(a.summary) for a in extra_anchors)
+                    if non_tech_reasons and not has_defect_anchor:
+                        stats["filtered_non_technical"] += 1
+                        _note_drop(
+                            num,
+                            f"non_technical_close:{non_tech_reasons[0]}",
+                            extra_anchors,
+                        )
+                        continue
+                cand.label_tier = assign_label_tier(
+                    "reject",
+                    _tier_severities(extra_anchors, technical_only=technical_only),
+                    technical_only=technical_only,
+                )
                 if cand.label_tier == "drop":
-                    stats["filtered_trivial_label"] += 1
-                    _note_drop(num, "trivial_label:reject", extra_anchors)
+                    if technical_only:
+                        stats["filtered_non_technical"] += 1
+                        _note_drop(num, "non_technical_only:reject", extra_anchors)
+                    else:
+                        stats["filtered_trivial_label"] += 1
+                        _note_drop(num, "trivial_label:reject", extra_anchors)
                     continue
                 candidates.append(cand)
                 stats["reject"] += 1

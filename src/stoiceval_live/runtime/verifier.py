@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -14,6 +15,7 @@ import time
 from typing import Any, Protocol
 import xml.etree.ElementTree as ET
 
+from stoiceval_live.runtime.offline import OfflineLimits, pin_image, run_offline
 from stoiceval_live.runtime.runners import get_runner
 from stoiceval_live.utils import run_pgroup, sha256_file, unpack_blind_workspace
 
@@ -275,6 +277,46 @@ def _summarize_track_counts(
     return f2p_pass, f2p_fail, p2p_pass, p2p_fail
 
 
+_IMPORT_NAME_ERR_RE = re.compile(
+    r"ImportError:\s+cannot import name\s+'([^']+)'\s+from\s+'([^']+)'"
+)
+_MOD_NOT_FOUND_RE = re.compile(
+    r"ModuleNotFoundError:\s+No module named\s+'([^']+)'"
+)
+
+
+def _repo_owned_packages(meta: dict[str, Any]) -> set[str]:
+    repo = str(meta.get("repo") or "").strip().lower()
+    pkgs: set[str] = set()
+    for sp in meta.get("source_paths") or ():
+        parts = [p for p in Path(str(sp)).parts if p not in (".", "src", "python", "libs")]
+        if parts:
+            pkgs.add(parts[0])
+    if "/" in repo:
+        pkgs.add(repo.split("/", 1)[1].replace("-", "_"))
+    if repo == "pydantic/pydantic-ai":
+        pkgs.update({"pydantic_ai", "pydantic_ai_slim", "pydantic_ai_harness", "pydantic_graph", "pydantic_evals"})
+    elif repo == "openai/openai-agents-python":
+        pkgs.add("agents")
+    elif repo == "sgl-project/sglang":
+        pkgs.update({"sglang", "sgl_kernel"})
+    return pkgs
+
+
+def is_missing_repo_symbol_error(output_text: str, meta: dict[str, Any]) -> str | None:
+    """Return error summary if pytest collection failed due to a missing repo-owned symbol/module."""
+    owned = _repo_owned_packages(meta)
+    for match in _IMPORT_NAME_ERR_RE.finditer(output_text or ""):
+        sym, mod = match.group(1), match.group(2)
+        if mod.split(".", 1)[0] in owned:
+            return f"cannot import name '{sym}' from '{mod}'"
+    for match in _MOD_NOT_FOUND_RE.finditer(output_text or ""):
+        mod = match.group(1)
+        if mod.split(".", 1)[0] in owned:
+            return f"No module named '{mod}'"
+    return None
+
+
 def evaluate_junit_report(
     report_path: Path,
     pytest_returncode: int,
@@ -484,8 +526,16 @@ class LocalPytestVerifier:
 
             if runner_name == "pytest" and scope != "p2p":
                 py = exe or self.default_python
+                export_checks: list[tuple[str, str]] = []
                 if "required_export" in meta:
                     mod_name, sym_name = meta["required_export"]
+                    export_checks.append((mod_name, sym_name))
+                for pair in meta.get("required_exports") or ():
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        t_pair = (str(pair[0]), str(pair[1]))
+                        if t_pair not in export_checks:
+                            export_checks.append(t_pair)
+                for mod_name, sym_name in export_checks:
                     probe_rc, probe_msg = self._probe_export(
                         py, mod_name, sym_name, work, env, timeout
                     )
@@ -538,7 +588,8 @@ class LocalPytestVerifier:
                         stdout=out_f,
                         stderr=subprocess.STDOUT,
                     )
-                logs.append(runner_out.read_text(encoding="utf-8", errors="replace"))
+                runner_text = runner_out.read_text(encoding="utf-8", errors="replace")
+                logs.append(runner_text)
                 outcomes = analyze_junit_checks(report, active_checks, runner=runner_name)
                 rc, summary = evaluate_junit_report(
                     report,
@@ -546,6 +597,13 @@ class LocalPytestVerifier:
                     meta,
                     requested_checks=active_checks,
                 )
+                if runner_name == "pytest" and int(proc.returncode or 0) == 2 and rc == 2:
+                    missing_repo_sym = is_missing_repo_symbol_error(runner_text, meta)
+                    if missing_repo_sym:
+                        rc = 1
+                        summary = (
+                            f"FAIL: missing repo symbol or module during test collection ({missing_repo_sym})"
+                        )
                 logs.append(summary)
             except subprocess.TimeoutExpired:
                 if runner_out.exists():
@@ -674,13 +732,26 @@ class DockerPytestVerifier:
         *,
         image_by_repo: dict[str, str],
         default_image: str = "python:3.12-slim",
+        limits: OfflineLimits = OfflineLimits(),
     ) -> None:
+        self.limits = limits
+        self._images: dict[str, str] = {}
         self.image_by_repo = {k.lower(): v for k, v in image_by_repo.items()}
         self.default_image = default_image
 
     @property
     def identity(self) -> str:
-        return f"docker-runner-v2:{sha256_file(Path(__file__))[:16]}"
+        runtime = sha256_file(Path(__file__).with_name("offline.py"))
+        return f"docker-runner-v3:{sha256_file(Path(__file__))[:16]}:{runtime[:16]}:{self.limits}"
+
+    def image_for(self, repo: str) -> str:
+        ref = self.image_by_repo.get(repo.lower(), self.default_image)
+        if ref not in self._images:
+            self._images[ref] = pin_image(ref)
+        return self._images[ref]
+
+    def identity_for(self, repo: str) -> str:
+        return f"{self.identity}:{self.image_for(repo)}"
 
     def grade(
         self,
@@ -691,7 +762,7 @@ class DockerPytestVerifier:
         scope: str = "all",
     ) -> GradeResult:
         meta = json.loads((task_dir / "source.json").read_text(encoding="utf-8"))
-        image = self.image_by_repo.get(str(meta.get("repo", "")).lower(), self.default_image)
+        image = self.image_for(str(meta.get("repo", "")))
         runner_name = str(meta.get("runner") or "pytest")
         adapter = get_runner(runner_name)
         active_checks, f2p_checks, p2p_checks = resolve_scoped_checks(meta, scope=scope)
@@ -783,40 +854,27 @@ class DockerPytestVerifier:
             else:
                 container_cmd = runner_cmd
 
-            env_flags: list[str] = []
-            for key, val in runner_env.items():
-                env_flags.extend(["-e", f"{key}={val}"])
-
-            cmd = [
-                "docker",
-                "run",
-                "--rm",
-                "--network=none",
-                "-v",
-                f"{work}:/work",
-                "-v",
-                f"{scratch_path}:/out",
-                "-w",
-                "/work",
-                *env_flags,
-                image,
-                *container_cmd,
-            ]
             out_file = scratch_path / "docker.log"
+            reports = scratch_path / "reports"
             try:
                 with out_file.open("w", encoding="utf-8") as handle:
-                    proc = run_pgroup(
-                        cmd, timeout=timeout, stdout=handle, stderr=subprocess.STDOUT
+                    returncode = run_offline(
+                        image, container_cmd, work=work, output=reports, env=runner_env,
+                        timeout=timeout, log=handle, limits=self.limits,
                     )
                 raw_log = out_file.read_text(encoding="utf-8", errors="replace")
-                report_xml = scratch_path / "result.xml"
+                report_xml = reports / "result.xml"
                 outcomes = analyze_junit_checks(report_xml, active_checks, runner=runner_name)
                 rc, summary = evaluate_junit_report(
                     report_xml,
-                    int(proc.returncode or 0),
+                    returncode,
                     meta,
                     requested_checks=active_checks,
                 )
+                if any(outcomes.get(c) in (None, "missing", "error") for c in active_checks):
+                    rc, summary = 2, "NOT_EVALUATED: missing or errored requested checks"
+                elif not meta.get("allow_partial_skips") and "skip" in outcomes.values():
+                    rc, summary = 2, "NOT_EVALUATED: skipped requested checks"
             except subprocess.TimeoutExpired:
                 raw_log = out_file.read_text(encoding="utf-8", errors="replace") if out_file.exists() else ""
                 rc, summary = 2, "NOT_EVALUATED: docker verifier timeout"

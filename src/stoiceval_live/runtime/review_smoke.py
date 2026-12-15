@@ -15,9 +15,11 @@ import sys
 import tarfile
 import tempfile
 from typing import Any
+import xml.etree.ElementTree as ET
 
 from stoiceval_live.runtime.review_grader import _apply_patch_text, _build_local_poc_env
-from stoiceval_live.utils import atomic_write_json
+from stoiceval_live.engine.review_release import execution_digest
+from stoiceval_live.utils import atomic_write_json, sha256_file, sha256_json
 
 _TEST_FILE_RE = re.compile(r"(^|/)(test_[^/]*\.py|[^/]*_test\.py)$")
 _DIFF_PATH_RE = re.compile(r"^\+\+\+ b/(.+)$", re.MULTILINE)
@@ -39,7 +41,10 @@ def smoke_review_package(package_dir: Path, *, timeout_sec: int = 300) -> dict[s
     gt = json.loads((package_dir / "ground_truth.json").read_text(encoding="utf-8"))
     base_tar = package_dir / "blind" / "base.tar.gz"
     pr_patch = (package_dir / "blind" / "pr.patch").read_text(encoding="utf-8", errors="replace")
-    result: dict[str, Any] = {"task_id": gt.get("task_id") or package_dir.name}
+    result: dict[str, Any] = {
+        "task_id": gt.get("task_id") or package_dir.name,
+        "execution_digest": execution_digest(package_dir),
+    }
 
     if str(gt.get("hardware") or "cpu") != "cpu":
         result["status"] = "skipped_gpu"
@@ -58,15 +63,28 @@ def smoke_review_package(package_dir: Path, *, timeout_sec: int = 300) -> dict[s
                 try:
                     _apply_patch_text(repo_dir, pr_patch)
                 except RuntimeError as exc:
-                    result.update({"status": "failed", "returncode": None, "tail": str(exc)[-1000:]})
+                    result.update(
+                        {"status": "failed", "returncode": None, "tail": str(exc)[-1000:]}
+                    )
                 else:
                     files = [f for f in touched_test_files(pr_patch) if (repo_dir / f).is_file()]
                     if not files:
                         result["status"] = "no_tests"
                     else:
                         try:
+                            report = Path(tmp) / "smoke.xml"
+                            inputs = {path: sha256_file(repo_dir / path) for path in files}
                             proc = subprocess.run(
-                                [sys.executable, "-m", "pytest", "-x", "-q", *files],
+                                [
+                                    sys.executable,
+                                    "-m",
+                                    "pytest",
+                                    "-x",
+                                    "-q",
+                                    "--junitxml",
+                                    str(report),
+                                    *files,
+                                ],
                                 cwd=repo_dir,
                                 env=_build_local_poc_env(repo_dir),
                                 capture_output=True,
@@ -75,16 +93,42 @@ def smoke_review_package(package_dir: Path, *, timeout_sec: int = 300) -> dict[s
                                 errors="replace",
                                 timeout=timeout_sec,
                             )
+                            cases = (
+                                ET.parse(report).findall(".//testcase") if report.exists() else []
+                            )
+                            passed = sorted(
+                                (case.get("classname", ""), case.get("name", ""))
+                                for case in cases
+                                if not any(
+                                    case.find(tag) is not None
+                                    for tag in ("error", "failure", "skipped")
+                                )
+                            )
                             result.update(
                                 {
-                                    "status": "ok" if proc.returncode == 0 else "failed",
+                                    "status": "ok" if proc.returncode == 0 and passed else "failed",
+                                    "executed": len(passed),
+                                    "checks_digest": sha256_json(
+                                        {"files": inputs, "passed": passed}
+                                    ),
                                     "returncode": proc.returncode,
                                     "files": files,
                                     "tail": (proc.stdout + proc.stderr)[-1500:],
                                 }
                             )
                         except subprocess.TimeoutExpired:
-                            result.update({"status": "failed", "returncode": None, "files": files, "tail": "timeout"})
+                            result.update(
+                                {
+                                    "status": "failed",
+                                    "returncode": None,
+                                    "files": files,
+                                    "tail": "timeout",
+                                }
+                            )
+                        except ET.ParseError:
+                            result.update(
+                                {"status": "failed", "files": files, "tail": "invalid smoke report"}
+                            )
     atomic_write_json(package_dir / "env_smoke.json", result)
     return result
 

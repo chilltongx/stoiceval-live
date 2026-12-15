@@ -32,8 +32,10 @@ PERF_REFACTOR_SIGNAL = re.compile(
     re.I,
 )
 EXCLUDED_SECURITY = re.compile(
-    r"\b(security|cve|ghsa|exploit|malicious|ssrf|xss|arbitrary code|injection|"
-    r"vulnerability|denial.of.service|sandbox escape|auth bypass)\b",
+    r"\b(cve-\d+|cve\b|ghsa|exploit|malicious|ssrf|xss|rce|arbitrary code|"
+    r"(?:sql|command|code|prompt|ldap|xpath|template)\s+injection|"
+    r"vulnerability|denial.of.service|sandbox escape|auth(?:entication|orization)? bypass|"
+    r"privilege escalation)\b",
     re.I,
 )
 STATE_TOPIC = re.compile(
@@ -247,6 +249,65 @@ def _infer_added_modules(
     return added[:6]
 
 
+def _adaptive_timeout_sec(
+    profile: RepoProfile, *, num_checks: int, code_changes: int
+) -> int:
+    repo = profile.repo.lower()
+    if repo == "marimo-team/marimo":
+        base = 360 if (num_checks >= 8 or code_changes >= 200) else 240
+    elif repo == "sgl-project/sglang":
+        if profile.hardware == "gpu-4090":
+            base = 420 if (num_checks >= 8 or code_changes >= 200) else 360
+        else:
+            base = 300 if (num_checks >= 10 or code_changes >= 200) else 240
+    elif repo == "tobymao/sqlglot":
+        base = 240 if (num_checks >= 15 or code_changes >= 200) else 180
+    else:
+        base = 240 if num_checks >= 15 else (180 if code_changes >= 200 else 120)
+    return max(profile.timeout_sec, base)
+
+
+def _extract_required_exports(
+    code_entries: list[dict[str, Any]],
+    combined_test_patch: str,
+    profile: RepoProfile,
+) -> list[list[str]]:
+    if not combined_test_patch or profile.runner != "pytest":
+        return []
+    exports: list[list[str]] = []
+    seen: set[tuple[str, str]] = set()
+    def_re = re.compile(r"^\+(?:async\s+)?(?:def|class)\s+([A-Za-z][A-Za-z0-9_]*)\b", re.MULTILINE)
+    for f in code_entries:
+        patch = str(f.get("patch") or "")
+        if not patch:
+            continue
+        rel = str(f.get("filename") or "")
+        for root in profile.python_roots:
+            rp = root.rstrip("/") + "/"
+            if rel.startswith(rp):
+                rel = rel[len(rp):]
+                break
+        if rel.endswith("/__init__.py"):
+            mod = rel[: -len("/__init__.py")].replace("/", ".")
+        elif rel.endswith(".py"):
+            mod = rel[:-3].replace("/", ".")
+        else:
+            continue
+        if not mod:
+            continue
+        for sym in def_re.findall(patch):
+            if sym.startswith("_"):
+                continue
+            if re.search(rf"\b{re.escape(sym)}\b", combined_test_patch):
+                pair = (mod, sym)
+                if pair not in seen:
+                    seen.add(pair)
+                    exports.append([mod, sym])
+                    if len(exports) >= 10:
+                        return exports
+    return exports
+
+
 def build_proposal(
     profile: RepoProfile,
     pr: dict[str, Any],
@@ -410,9 +471,10 @@ def build_proposal(
         "python_roots": list(profile.python_roots),
         "pytest_args": list(profile.pytest_args),
         "hardware": profile.hardware,
-        "timeout_sec": max(
-            profile.timeout_sec,
-            240 if len(f2p_checks) >= 15 else profile.timeout_sec,
+        "timeout_sec": _adaptive_timeout_sec(
+            profile,
+            num_checks=len(f2p_checks),
+            code_changes=code_changes,
         ),
         "difficulty": {
             "changed_files": meta.get("changed_files") or len(files),
@@ -427,6 +489,13 @@ def build_proposal(
         recipe["issue"] = int(issue["number"])
     if added_mods:
         recipe["required_modules"] = added_mods
+    req_exports = _extract_required_exports(
+        code_entries,
+        "\n".join(str(f.get("patch") or "") for f in files if f.get("filename") in set(all_test_paths)),
+        profile,
+    )
+    if req_exports:
+        recipe["required_exports"] = req_exports
     return recipe
 
 

@@ -6,11 +6,14 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
+import tempfile
 import time
 from typing import Any, Callable, Protocol
 
-from stoiceval_live.utils import run_pgroup
+from stoiceval_live.runtime.offline import pin_image, run_offline
+from stoiceval_live.utils import run_pgroup, sha256_file, sha256_json
 
 
 @dataclass
@@ -108,6 +111,7 @@ class CommandSolverAdapter:
         command_template: list[str] | str,
         *,
         extra_env: dict[str, str] | None = None,
+        docker_image: str | None = None,
     ) -> None:
         self.name = name
         self.command_template = (
@@ -116,6 +120,16 @@ class CommandSolverAdapter:
             else list(command_template)
         )
         self.extra_env = dict(extra_env or {})
+        self.image = pin_image(docker_image) if docker_image else None
+        self.identity = sha256_json(
+            {
+                "protocol": "command-v2",
+                "command": self.command_template,
+                "image": self.image,
+                "adapter": sha256_file(Path(__file__)),
+                "env": self.extra_env,
+            }
+        )
 
     def solve(
         self,
@@ -127,46 +141,97 @@ class CommandSolverAdapter:
         attempt_dir.mkdir(parents=True, exist_ok=True)
         _init_git_baseline(workspace)
         fmt = {
-            "workspace": str(workspace),
-            "task_file": str(workspace / "TASK.md"),
-            "attempt_dir": str(attempt_dir),
+            "workspace": "/work" if self.image else str(workspace),
+            "task_file": "/work/TASK.md" if self.image else str(workspace / "TASK.md"),
+            "attempt_dir": "/out" if self.image else str(attempt_dir),
             "model": self.name,
         }
         cmd = [part.format(**fmt) for part in self.command_template]
         env = {**os.environ, **self.extra_env}
-        log_path = attempt_dir / "solver.log"
-        started = time.monotonic()
-        timed_out = False
-        exit_code = 0
-        error: str | None = None
-        with log_path.open("w", encoding="utf-8") as log_file:
-            try:
-                proc = run_pgroup(
-                    cmd,
-                    cwd=workspace,
-                    env=env,
-                    timeout=timeout_sec,
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
+        # Keep the initial Git index outside the command's workspace. A submitted
+        # commit and an uncommitted change should produce the same candidate diff.
+        with tempfile.TemporaryDirectory(prefix="stoic-baseline-") as scratch:
+            baseline = Path(scratch) / "baseline.git"
+            shutil.copytree(workspace / ".git", baseline)
+            log_path = attempt_dir / "solver.log"
+            started = time.monotonic()
+            timed_out = False
+            exit_code = 0
+            error: str | None = None
+            with log_path.open("w", encoding="utf-8") as log_file:
+                try:
+                    if self.image:
+                        exit_code = run_offline(
+                            self.image,
+                            cmd,
+                            work=workspace,
+                            output=attempt_dir / "solver-output",
+                            env=self.extra_env,
+                            timeout=timeout_sec,
+                            log=log_file,
+                        )
+                    else:
+                        proc = run_pgroup(
+                            cmd,
+                            cwd=workspace,
+                            env=env,
+                            timeout=timeout_sec,
+                            stdout=log_file,
+                            stderr=subprocess.STDOUT,
+                        )
+                        exit_code = int(proc.returncode or 0)
+                    if exit_code != 0:
+                        error = f"solver_exit_{exit_code}"
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    exit_code = 124
+                except OSError as exc:
+                    error = str(exc)
+                    exit_code = 1
+            elapsed = time.monotonic() - started
+            timed_out = timed_out or elapsed > timeout_sec
+            patch_path = attempt_dir / "candidate.patch"
+            if timed_out or error:
+                # This generic adapter has no live checkpoint contract.
+                patch_path.write_bytes(b"")
+            else:
+                git = [
+                    "git",
+                    f"--git-dir={baseline.resolve()}",
+                    f"--work-tree={workspace.resolve()}",
+                ]
+                subprocess.run([*git, "add", "-A"], cwd=workspace, check=True, capture_output=True)
+                patch_path.write_bytes(
+                    subprocess.run(
+                        [
+                            *git,
+                            "diff",
+                            "--cached",
+                            "--binary",
+                            "HEAD",
+                            "--",
+                            ".",
+                            ":(exclude)TASK.md",
+                        ],
+                        cwd=workspace,
+                        check=True,
+                        capture_output=True,
+                    ).stdout
                 )
-                exit_code = int(proc.returncode or 0)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                exit_code = 124
-            except OSError as exc:
-                error = str(exc)
-                exit_code = 1
-        patch_path = attempt_dir / "candidate.patch"
-        _capture_git_diff(workspace, patch_path)
-        return SolverAttempt(
-            solver_name=self.name,
-            patch_path=patch_path,
-            timed_out=timed_out,
-            seconds=round(time.monotonic() - started, 2),
-            exit_code=exit_code,
-            error=error,
-            metadata={"solver_log": str(log_path)},
-        )
+            return SolverAttempt(
+                solver_name=self.name,
+                patch_path=patch_path,
+                timed_out=timed_out,
+                seconds=round(elapsed, 3),
+                exit_code=exit_code,
+                error=error,
+                metadata={
+                    "solver_log": str(log_path),
+                    "isolation": "docker-offline" if self.image else "host-cli",
+                    "image": self.image,
+                    "submission_policy": "normal-exit",
+                },
+            )
 
 
 class FunctionSolverAdapter:

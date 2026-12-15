@@ -18,6 +18,7 @@ from typing import Any
 
 from stoiceval_live.adapters.llm import OpenAICompatibleProvider, StructuredLLMProvider
 from stoiceval_live.config import RepoProfile
+from stoiceval_live.engine.review_release import package_digest
 from stoiceval_live.memory.pitfall_memory import PitfallMemoryStore
 from stoiceval_live.package.review_packager import sanitize_pr_text
 from stoiceval_live.supervision.gates import (
@@ -414,6 +415,36 @@ def _get_label_adjudicator_instructions(lang: str = "en") -> str:
     )
 
 
+def _anchor_excerpt(patch: str, anchors: list[dict[str, Any]], *, post: bool = False) -> str:
+    if len(patch) <= 12000 or not anchors:
+        return patch[:12000]
+    by_path = {}
+    for section in re.split(r"(?m)(?=^diff --git )", patch):
+        match = re.match(r"diff --git a/(.+) b/(.+)\n", section)
+        if match:
+            by_path[match[1 if post else 2]] = section
+    excerpts = []
+    budget = 12000 // len(anchors)
+    for anchor in anchors:
+        path = anchor.get("path")
+        section = by_path.get(path, "")
+        lines = section.splitlines()
+        target = int(anchor.get("line") or 0)
+        nearest = (float("inf"), 0)
+        current = None
+        for index, line in enumerate(lines):
+            match = re.match(r"^@@ -(\d+)(?:,\d+)? \+(\d+)", line)
+            if match:
+                current = int(match[1 if post else 2])
+            elif current is not None and not line.startswith("+" if post else "-"):
+                nearest = min(nearest, (abs(current - target), index))
+                current += 1
+        offset = sum(len(line) + 1 for line in lines[:nearest[1]])
+        start = max(0, min(offset - budget // 2, len(section) - budget))
+        excerpts.append(f"{path}:{target}\n{section[start:start + budget]}")
+    return "\n".join(excerpts)
+
+
 def adjudicate_review_label(
     gt: dict[str, Any],
     pr_patch: str,
@@ -450,8 +481,8 @@ def adjudicate_review_label(
             }
             for i, a in enumerate(anchors)
         ],
-        "pr_patch_excerpt": pr_patch[:12000],
-        "post_review_patch_excerpt": post_review_patch[:12000],
+        "pr_patch_excerpt": _anchor_excerpt(pr_patch, anchors),
+        "post_review_patch_excerpt": _anchor_excerpt(post_review_patch, anchors, post=True),
     }
     turn = _structured_turn_with_retry(
         llm,
@@ -520,6 +551,7 @@ def supervise_review_package(
     max_nits: int = 2,
     label_adjudication: bool = True,
     label_effort: str = "medium",
+    skeptic_model: str | None = None,
 ) -> dict[str, Any]:
     """Run an independent Reviewer Gate (single-turn or risk-tiered multi-agent) on a PR review package."""
     gate_started = time.monotonic()
@@ -567,8 +599,10 @@ def supervise_review_package(
     inputs_sha256 = {
         "pr_context": sha256_file(ctx_path),
         "pr_patch": sha256_file(patch_path),
+        "base_archive": sha256_file(blind_dir / "base.tar.gz") if (blind_dir / "base.tar.gz").is_file() else None,
         "ground_truth": sha256_file(gt_path),
         "memory_snapshot_hash": mem_hash,
+        "post_review": sha256_file(package_dir / "post_review.patch") if (package_dir / "post_review.patch").is_file() else None,
     }
     policy_hash = sha256_json(
         {
@@ -580,6 +614,10 @@ def supervise_review_package(
             "voter_quorum": voter_quorum,
             "max_nits": eff_max_nits,
             "guidelines": guidelines,
+            "skeptic": skeptic_model,
+            "label_adjudication": label_adjudication,
+            "label_effort": label_effort,
+            "apply_revisions": apply_revisions,
         }
     )
     dest = destination or (package_dir / "review_supervision.json")
@@ -826,8 +864,33 @@ def supervise_review_package(
         sanitized_rev = sanitize_pr_text(decision["revised_instruction"])
         decision["revised_instruction"] = sanitized_rev or None
         if decision["revised_instruction"] is None:
-            decision["decision"] = "accept"
+            raise ValueError("Empty revision cannot approve a review task")
     _validate_curation_decision(decision)
+
+    skeptic = None
+    if skeptic_model and decision["decision"] == "accept":
+        challenge = _structured_turn_with_retry(
+            llm, model=skeptic_model, effort=label_effort, timeout_sec=timeout_sec,
+            prompt=json.dumps({"context": pr_context, "patch": pr_patch[:48000]}, ensure_ascii=False),
+            instructions=(
+                "Independently challenge both interpretations of this change. Identify the public "
+                "contract and the strongest case for an intentional behavior change. Report block "
+                "only for a concrete release-blocking regression, not style, preference or a changed "
+                "result alone. Return uncertain if the contract or evidence is insufficient."
+            ),
+            output_schema={
+                "type": "object", "additionalProperties": False, "required": ["decision", "reason"],
+                "properties": {
+                    "decision": {"type": "string", "enum": ["block", "allow", "uncertain"]},
+                    "reason": {"type": "string"},
+                },
+            },
+        )
+        skeptic = {**challenge.data, "model": skeptic_model}
+        turn_usage = sum_usage([turn_usage, challenge.usage])
+        expected = "allow" if gt["label"] == "merge_ready" else "block"
+        if skeptic.get("decision") != expected:
+            decision.update(decision="reject", findings=[f"Needs adjudication: {skeptic.get('reason')}"])
 
     applied_revision = False
     if (
@@ -861,6 +924,7 @@ def supervise_review_package(
         "model": model,
         "effort": effort,
         "applied_revision": applied_revision,
+        "skeptic": skeptic,
         "inputs_sha256": inputs_sha256,
         "review_policy_sha256": policy_hash,
         "risk_assessment": risk.to_dict(),
@@ -907,6 +971,7 @@ def supervise_review_batch(
     max_nits: int = 2,
     label_adjudication: bool = True,
     label_effort: str = "medium",
+    skeptic_model: str | None = None,
 ) -> dict[str, Any]:
     """Run independent Reviewer Gate across packaged tasks with pitfall memory distillation."""
     provider = llm or OpenAICompatibleProvider()
@@ -947,6 +1012,7 @@ def supervise_review_batch(
                 max_nits=max_nits,
                 label_adjudication=label_adjudication,
                 label_effort=label_effort,
+                skeptic_model=skeptic_model,
             )
             return {
                 "task_id": tid,
@@ -954,6 +1020,8 @@ def supervise_review_batch(
                 "label": entry.get("label"),
                 "status": "ok",
                 "decision": rec["decision"],
+                "skeptic": rec.get("skeptic"),
+                "package_digest": package_digest(pkg_dir),
                 "applied_revision": bool(rec.get("applied_revision")),
                 "findings": rec["findings"],
                 "improvements": rec["improvements"],
@@ -1011,7 +1079,6 @@ def supervise_review_batch(
         r["task_id"]
         for r in ordered
         if r.get("decision") == "accept"
-        or (apply_revisions and r.get("decision") == "revise" and r.get("applied_revision"))
     ]
     memory_facts_total = (
         len((memory.load_snapshot().get("facts") or {})) if memory is not None else 0
@@ -1045,6 +1112,23 @@ def arbitrate_review_trials(
     timeout_sec: int = 180,
 ) -> dict[str, Any]:
     """Arbitrate multi-model review disagreements, errors, or all-non-positive scores."""
+    pending = [
+        row["grade"] for row in model_results.values()
+        if isinstance(row.get("grade"), dict) and (
+            row["grade"].get("score_eligible") is False
+            or row["grade"].get("needs_adjudication") is True
+        )
+    ]
+    if pending:
+        return {
+            "task_id": pending[0].get("task_id") or package_dir.name,
+            "classification": "PENDING_REVIEW",
+            "score_eligible": False,
+            "evidence": sorted({
+                grade.get("adjudication_reason") or "ineligible_grader_result" for grade in pending
+            }),
+            "recommended_action": "independent_review",
+        }
     decisions = {
         r["grade"]["predicted_decision"]
         for r in model_results.values()
@@ -1263,10 +1347,22 @@ def arbitrate_review_reports(
     }
 
     by_model: dict[str, dict[str, dict[str, Any]]] = {}
+    protocols = set()
     for rp in report_paths:
         rep = json.loads(rp.read_text(encoding="utf-8"))
+        protocols.add((rep.get("release_id"), rep.get("scoring_version")))
         m_name = str(rep.get("model") or rp.stem)
-        by_model[m_name] = {t["task_id"]: t for t in (rep.get("tasks") or [])}
+        label = m_name
+        repeat = 1
+        while label in by_model:
+            repeat += 1
+            label = f"{m_name} (repeat {repeat})"
+        trials = rep.get("tasks") or []
+        by_model[label] = {item["task_id"]: item for item in trials}
+        if len(by_model[label]) != len(trials):
+            raise ValueError("Duplicate task in review arbitration report")
+    if len(protocols) != 1:
+        raise ValueError("Review arbitration requires a common release and scoring version")
 
     shared_ids = sorted(set.intersection(*(set(m.keys()) for m in by_model.values())))
 

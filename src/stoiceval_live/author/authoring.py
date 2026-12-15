@@ -385,6 +385,59 @@ def author_task(
                 enable_anti_overhinting=config.enable_anti_overhinting,
             )
             if leak_violations:
+                # 1 bounded auto-sanitize retry before failing the task
+                try:
+                    sanitize_prompt = json.dumps(
+                        {
+                            "task_mode": task_mode,
+                            "leak_violations": leak_violations,
+                            "previous_draft": {
+                                k: draft.get(k)
+                                for k in ("instruction", "counterexample", "mutation", "pytest")
+                            },
+                            "instruction_rule": (
+                                "Strip ONLY the flagged internal paths, internal/private symbols, "
+                                "or verbatim lines from `instruction` while preserving external contract clarity."
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )
+                    retry_turn = llm.structured_turn(
+                        prompt=sanitize_prompt,
+                        instructions=instructions,
+                        output_schema=schema,
+                        model=config.author_model,
+                        effort=config.reasoning_effort,
+                        timeout_sec=config.llm_timeout_sec,
+                    )
+                    retry_draft = retry_turn.data
+                    if (
+                        isinstance(retry_draft, dict)
+                        and retry_draft.get("decision") == "draft"
+                        and str(retry_draft.get("instruction") or "").strip()
+                        and str(retry_draft.get("counterexample") or "").strip()
+                    ):
+                        retry_leaks = check_instruction_leakage(
+                            str(retry_draft["instruction"]),
+                            ref_patch,
+                            task_mode=task_mode,
+                            source_paths=list(meta.get("source_paths") or []),
+                            tests_patch=tests_patch,
+                            runner=runner_name,
+                            enable_anti_overhinting=config.enable_anti_overhinting,
+                        )
+                        if not retry_leaks:
+                            draft = retry_draft
+                            record["draft"] = draft
+                            record["auto_sanitized"] = True
+                            record["auto_sanitize_violations"] = leak_violations
+                            atomic_write_json(receipt, record)
+                            leak_violations = []
+                        else:
+                            leak_violations = retry_leaks
+                except Exception:
+                    pass
+            if leak_violations:
                 raise AuthorHold("Draft anti-leakage gate failed: " + "; ".join(leak_violations))
 
         with tempfile.TemporaryDirectory(dir=folder) as td:

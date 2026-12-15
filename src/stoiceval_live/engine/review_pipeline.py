@@ -17,7 +17,9 @@ from typing import Any
 
 from stoiceval_live.adapters.llm import OpenAICompatibleProvider, StructuredLLMProvider
 from stoiceval_live.config import RepoProfile
+from stoiceval_live.engine.review_release import require_draft, select_review_tasks
 from stoiceval_live.memory.pitfall_memory import PitfallMemoryStore
+from stoiceval_live.memory.review_rules import freeze_review_guidance, guidance_text
 from stoiceval_live.package.review_packager import (
     build_after_fix_counterpart,
     build_review_package,
@@ -28,10 +30,12 @@ from stoiceval_live.runtime.review_grader import (
     ReviewVerdict,
     classify_poc_outcome,
     grade_review_verdict,
+    summarize_fix_pairs,
     summarize_review_grades,
     verify_review_poc,
 )
 from stoiceval_live.select.review_miner import (
+    TECHNICAL_ONLY_CLASS_RATIOS,
     ReviewAnchor,
     ReviewSnapshotCandidate,
     classify_pr_candidates,
@@ -109,8 +113,9 @@ def candidate_from_dict(data: dict[str, Any]) -> ReviewSnapshotCandidate:
         label_tier=str(data.get("label_tier") or ""),
         context_anchors=context_anchors,
         followup_pr=data.get("followup_pr"),
-        last_edited_at=str(data.get("last_edited_at") or ""),
+        last_edited_at=data.get("last_edited_at"),
         body_edited_after_snapshot=bool(data.get("body_edited_after_snapshot") or False),
+        repair_support=dict(data.get("repair_support") or {}),
     )
 
 
@@ -124,6 +129,7 @@ def mine_review_candidates(
     out_path: Path | None = None,
     pr_numbers: list[str] | None = None,
     hardware_filter: bool = True,
+    technical_only: bool = False,
 ) -> dict[str, Any]:
     """Mine, deduplicate, and stratified-balance review candidates across repos.
 
@@ -133,6 +139,7 @@ def mine_review_candidates(
     all_selected: list[ReviewSnapshotCandidate] = []
     repo_stats: dict[str, dict[str, int]] = {}
     dropped_all: list[dict[str, Any]] = []
+    ratios = TECHNICAL_ONLY_CLASS_RATIOS if technical_only else None
 
     if pr_numbers:
         by_repo: dict[str, list[int]] = {}
@@ -149,7 +156,11 @@ def mine_review_candidates(
             raw_prs = fetch_review_prs_by_number(repo, sorted(set(nums)))
             dropped: list[dict[str, Any]] = []
             candidates, stats = classify_pr_candidates(
-                repo, raw_prs, dropped=dropped, hardware_filter=hardware_filter
+                repo,
+                raw_prs,
+                dropped=dropped,
+                hardware_filter=hardware_filter,
+                technical_only=technical_only,
             )
             all_selected.extend(dedup_one_snapshot_per_pr(candidates, seed=seed))
             repo_stats[repo] = stats
@@ -167,10 +178,14 @@ def mine_review_candidates(
             raw_prs = fetch_review_prs(repo, days=days, max_prs=max_prs)
             dropped = []
             candidates, stats = classify_pr_candidates(
-                repo, raw_prs, dropped=dropped, hardware_filter=hardware_filter
+                repo,
+                raw_prs,
+                dropped=dropped,
+                hardware_filter=hardware_filter,
+                technical_only=technical_only,
             )
             deduped = dedup_one_snapshot_per_pr(candidates, seed=seed)
-            balanced = stratified_balance(deduped, target_total=per_repo, seed=seed)
+            balanced = stratified_balance(deduped, target_total=per_repo, ratios=ratios, seed=seed)
             all_selected.extend(balanced)
             repo_stats[repo] = stats
             dropped_all.extend({"repo": repo, **d} for d in dropped)
@@ -180,6 +195,7 @@ def mine_review_candidates(
         "days": days,
         "max_prs": max_prs,
         "per_repo": per_repo,
+        "technical_only": technical_only,
         "total_selected": len(all_selected),
         "repo_stats": repo_stats,
         "dropped": dropped_all,
@@ -254,6 +270,8 @@ def fetch_pr_commits(
 def verify_blind_package(package_dir: Path) -> list[str]:
     """Self-check a packaged task for .git, ground_truth, or metadata leakage."""
     errors: list[str] = []
+    if (package_dir / "blind" / "fixed.patch").exists():
+        errors.append("fixed.patch leaked into blind workspace")
     with tempfile.TemporaryDirectory() as tmp:
         ws = export_blind_review_workspace(package_dir, Path(tmp) / "ws")
         if (ws / "repo" / ".git").exists():
@@ -282,10 +300,18 @@ def pack_review_candidates(
     *,
     out_dir: Path,
     repos_cache_dir: Path,
+    include_after_fix: bool = False,
 ) -> dict[str, Any]:
-    """Fetch PR commits, build blind packages, and run anti-leakage checks."""
+    """Fetch PR commits, build blind packages, and run anti-leakage checks.
+
+    When `include_after_fix=True`, also packages anchor-projected after-fix `merge_ready`
+    counterparts into the same `out_dir` and records `pairs` in `manifest.json` so
+    paired flip-rate evaluation runs automatically in a single blind pass.
+    """
+    require_draft(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     results: list[dict[str, Any]] = []
+    pairs: list[dict[str, Any]] = []
     succeeded = 0
     failed = 0
 
@@ -301,6 +327,7 @@ def pack_review_candidates(
             "status": "ok",
             "errors": [],
         }
+        bare_repo: Path | None = None
         try:
             bare_repo = ensure_bare_repo(cand.repo, repos_cache_dir)
             fetch_pr_commits(bare_repo, cand.pr_number, cand.base_sha, cand.head_sha)
@@ -323,12 +350,61 @@ def pack_review_candidates(
             failed += 1
         results.append(entry)
 
-    manifest = {
-        "total": len(candidates),
+        if (
+            include_after_fix
+            and entry["status"] == "ok"
+            and bare_repo is not None
+            and cand.label == "request_changes"
+            and cand.final_head_sha
+            and cand.final_head_sha != cand.head_sha
+        ):
+            repo_slug = cand.repo.split("/")[-1].lower().replace("_", "-")
+            after_tid = f"{repo_slug}-pr-{cand.pr_number}-{cand.final_head_sha[:8]}"
+            after_dir = out_dir / after_tid
+            after_entry: dict[str, Any] = {
+                "task_id": after_tid,
+                "repo": cand.repo,
+                "pr_number": cand.pr_number,
+                "label": "merge_ready",
+                "hardware": cand.hardware,
+                "package_dir": str(after_dir),
+                "before_task_id": cand.task_id,
+                "status": "ok",
+                "errors": [],
+            }
+            try:
+                built = build_after_fix_counterpart(pkg_dir, bare_repo, after_dir)
+                if built is not None:
+                    after_leaks = verify_blind_package(built)
+                    if after_leaks:
+                        after_entry["status"] = "failed"
+                        after_entry["errors"] = after_leaks
+                        failed += 1
+                    else:
+                        succeeded += 1
+                        pairs.append(
+                            {
+                                "before_task_id": cand.task_id,
+                                "after_task_id": after_tid,
+                                "repo": cand.repo,
+                                "pr_number": cand.pr_number,
+                            }
+                        )
+                    results.append(after_entry)
+            except Exception as exc:
+                after_entry["status"] = "failed"
+                after_entry["errors"] = [str(exc)]
+                failed += 1
+                results.append(after_entry)
+
+    manifest: dict[str, Any] = {
+        "total": len(results),
         "succeeded": succeeded,
         "failed": failed,
         "tasks": results,
     }
+    if pairs:
+        manifest["pairs"] = pairs
     atomic_write_json(out_dir / "manifest.json", manifest)
     return manifest
 
@@ -377,10 +453,12 @@ BLIND_REVIEW_PROMPT = (
     "Read `PR_CONTEXT.md` and `pr.patch`, and inspect only the relevant files in `repo/`.\n"
     "Do NOT install dependencies or run heavy/GPU test suites locally.\n"
     "Decide whether this PR snapshot is `merge_ready`, `request_changes`, or `reject`.\n"
-    "If you find a defect, cite exact file paths (relative to `repo/`) and line numbers in `issues`, "
-    "and if possible provide a minimal unified diff `poc_patch` (relative to `repo/`) and "
-    "`poc_test_cmd` that FAILS when `pr.patch` is applied and PASSES on `repo/` alone "
-    "(the grading sandbox will execute `poc_test_cmd`, including on RTX 4090 for GPU repos).\n"
+    "Only block (`request_changes` or `reject`) for concrete technical defects (logic bugs, regressions, "
+    "concurrency/security hazards, or contract breaks) — never for style, naming, or roadmap preferences.\n"
+    "Whenever you block a PR, cite exact file paths (relative to `repo/`) and line numbers in `issues`, "
+    "AND provide a minimal executable unified diff `poc_patch` (relative to `repo/`) plus `poc_test_cmd` "
+    "that FAILS when `pr.patch` is applied and PASSES on `repo/` alone (primary evidence executed in the "
+    "grading sandbox, including RTX 4090 for GPU repos).\n"
     "Respond ONLY with JSON matching the output schema."
 )
 
@@ -493,29 +571,29 @@ def run_codex_review_eval(
     resume: bool = False,
     approved_from: Path | None = None,
     agent_memory: PitfallMemoryStore | None = None,
+    scoring_version: str = "v3",
+    require_pairs: bool = False,
     out_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run Codex CLI blind PR review across packaged tasks and grade with percentage summary."""
-    manifest = json.loads((packages_dir / "manifest.json").read_text(encoding="utf-8"))
-    tasks = [t for t in (manifest.get("tasks") or []) if t.get("status") == "ok"]
-    if approved_from is not None:
-        sup = json.loads(approved_from.read_text(encoding="utf-8"))
-        approved = set(sup.get("approved_task_ids") or [])
-        tasks = [t for t in tasks if t["task_id"] in approved]
-    if task_ids:
-        wanted = set(task_ids)
-        tasks = [t for t in tasks if t["task_id"] in wanted]
-
+    tasks, pairs, release_id = select_review_tasks(packages_dir, approved_from, task_ids, require_pairs)
+    if release_id and (scoring_version != "v5" or not verify_poc):
+        raise ValueError("Frozen reviews require v5 scoring with PoC verification")
+    memory_digest, guidance = freeze_review_guidance(agent_memory, packages_dir, tasks)
     results_by_id: dict[str, dict[str, Any]] = {}
     if resume and out_path is not None and out_path.is_file():
         prev = json.loads(out_path.read_text(encoding="utf-8"))
+        if (prev.get("memory_digest") != memory_digest
+                or prev.get("release_id") != release_id or prev.get("scoring_version") != scoring_version
+                or prev.get("model") != model or prev.get("mode") != "codex"
+                or prev.get("reasoning_effort") != reasoning_effort or prev.get("timeout_sec") != timeout_sec):
+            raise ValueError("Cannot resume a different release, scorer, model or budget")
         for item in prev.get("tasks") or []:
             if item.get("status") == "ok" and item.get("task_id"):
                 results_by_id[str(item["task_id"])] = item
 
     pending = [t for t in tasks if t["task_id"] not in results_by_id]
     write_lock = threading.Lock()
-    mem_lock = threading.Lock()
 
     def _build_report() -> dict[str, Any]:
         ordered = [results_by_id[t["task_id"]] for t in tasks if t["task_id"] in results_by_id]
@@ -526,13 +604,22 @@ def run_codex_review_eval(
         ]
         grades = [ReviewGrade(**item["grade"]) for item in ok_items]
         poc_details = [item.get("poc_detail") for item in ok_items]
-        return {
+        rep: dict[str, Any] = {
             "mode": "codex",
+            "release_id": release_id,
+            "timeout_sec": timeout_sec,
+            "memory_digest": memory_digest,
+            "memory_policy": "review-templates-v1" if memory_digest else "blind",
+            "official": bool(not memory_digest and release_id and tasks and len(grades) == len(tasks) and all(g.score_eligible for g in grades)),
             "model": model,
             "reasoning_effort": reasoning_effort,
+            "scoring_version": scoring_version,
             "summary": summarize_review_grades(grades, poc_details=poc_details),
             "tasks": ordered,
         }
+        if pairs:
+            rep["pair_summary"] = summarize_fix_pairs(pairs, results_by_id)
+        return rep
 
     def _run_one(entry: dict[str, Any]) -> dict[str, Any]:
         tid = entry["task_id"]
@@ -541,34 +628,8 @@ def run_codex_review_eval(
             pkg_dir = packages_dir / pkg_dir.name
         gt = json.loads((pkg_dir / "ground_truth.json").read_text(encoding="utf-8"))
 
-        pitfall_block = ""
-        if agent_memory is not None:
-            with mem_lock:
-                _, raw_hits = agent_memory.retrieve_for_task(
-                    repo=str(gt.get("repo") or ""),
-                    task_id=tid,
-                    pr_number=gt.get("pr_number"),
-                    query_text=" ".join(
-                        [
-                            str(gt.get("title") or ""),
-                            *(gt.get("changed_files") or []),
-                        ]
-                    ),
-                    paths=list(gt.get("changed_files") or []),
-                    min_score=0.5,
-                )
-            snap_ts = str(gt.get("snapshot_ts") or "")
-            causal_hits = [
-                h
-                for h in raw_hits
-                if not snap_ts or not h.get("recorded_at") or str(h["recorded_at"]) < snap_ts
-            ]
-            if causal_hits:
-                lines = ["\n\n## Historical Repository Pitfalls"]
-                for h in causal_hits:
-                    lines.append(f"- [{h.get('topic')}] {h.get('statement')}")
-                pitfall_block = "\n".join(lines)
-
+        topics = guidance.get(tid, [])
+        pitfall_block = guidance_text(topics)
         prompt = build_blind_review_prompt(pitfall_block)
         res = codex_blind_review(
             pkg_dir,
@@ -585,11 +646,14 @@ def run_codex_review_eval(
             return {"task_id": tid, "status": "error", "error": str(res.get("error"))}
         verdict = ReviewVerdict.from_dict(res["verdict"])
         poc_ok = bool(res.get("poc_verified"))
-        grade = grade_review_verdict(verdict, gt, poc_verified=poc_ok)
+        grade = grade_review_verdict(
+            verdict, gt, poc_verified=poc_ok, scoring_version=scoring_version, poc_detail=res.get("poc_detail")
+        )
         return {
             "task_id": tid,
             "status": "ok",
             "verdict": res["verdict"],
+            "guidance_topics": topics,
             "grade": grade.to_dict(),
             "poc_verified": poc_ok,
             "poc_detail": res.get("poc_detail"),
@@ -799,7 +863,7 @@ def get_blind_pr_synthesizer_instructions(
             "你是资深项目维护者，负责汇总经独立投票确认的阻塞问题（`confirmed_blocking`），给出最终 `REVIEW_VERDICT_SCHEMA` 裁决：\n"
             "- 若问题是可修复的局部实现缺陷，选 `request_changes`；若存在根本性设计/安全问题或方向错误，选 `reject`；\n"
             "- `issues` 中必须精确引用相对于仓库根目录的 `path` 与行号 `line`；\n"
-            "- 若可能，提供最小化 `poc_patch` 与 `poc_test_cmd`（在基线上通过、合入 `pr.patch` 后失败）。\n"
+            "- 只要做出阻断裁决，请务必构造最小化可执行 `poc_patch` 与 `poc_test_cmd`（在基线上通过、合入 `pr.patch` 后因真实断言失败，作为核心评分依据）。\n"
             "仅返回符合 `REVIEW_VERDICT_SCHEMA` 的 JSON。"
             + extra
         )
@@ -808,7 +872,8 @@ def get_blind_pr_synthesizer_instructions(
         "into a final `REVIEW_VERDICT_SCHEMA` decision:\n"
         "- Choose `request_changes` for fixable implementation defects, or `reject` for fundamental design/safety flaws.\n"
         "- Populate `issues` with exact repo-relative `path` and `line` numbers grounded in `confirmed_blocking`.\n"
-        "- When possible, provide a minimal unified diff `poc_patch` and `poc_test_cmd` that PASSES on baseline and FAILS with `pr.patch`.\n"
+        "- Whenever blocking a PR, provide a minimal executable unified diff `poc_patch` and `poc_test_cmd` "
+        "that PASSES on baseline and FAILS with `pr.patch` (primary sandbox-verified evidence).\n"
         "Respond ONLY with JSON matching `REVIEW_VERDICT_SCHEMA`."
         + extra
     )
@@ -1231,6 +1296,8 @@ def run_multi_agent_review_eval(
     approved_from: Path | None = None,
     agent_memory: PitfallMemoryStore | None = None,
     lang: str = "en",
+    scoring_version: str = "v3",
+    require_pairs: bool = False,
     out_path: Path | None = None,
     trace_dir: Path | None = None,
     hitl_handler: HitlHandler | None = None,
@@ -1240,26 +1307,25 @@ def run_multi_agent_review_eval(
     """Run strictly blind multi-agent PR review eval across packaged tasks and grade results."""
     provider = llm or OpenAICompatibleProvider()
     profiles = repo_profiles or {}
-    manifest = json.loads((packages_dir / "manifest.json").read_text(encoding="utf-8"))
-    tasks = [t for t in (manifest.get("tasks") or []) if t.get("status") == "ok"]
-    if approved_from is not None:
-        sup = json.loads(approved_from.read_text(encoding="utf-8"))
-        approved = set(sup.get("approved_task_ids") or [])
-        tasks = [t for t in tasks if t["task_id"] in approved]
-    if task_ids:
-        wanted = set(task_ids)
-        tasks = [t for t in tasks if t["task_id"] in wanted]
-
+    tasks, pairs, release_id = select_review_tasks(packages_dir, approved_from, task_ids, require_pairs)
+    if release_id and (scoring_version != "v5" or not verify_poc):
+        raise ValueError("Frozen reviews require v5 scoring with PoC verification")
+    memory_digest, guidance = freeze_review_guidance(agent_memory, packages_dir, tasks)
     results_by_id: dict[str, dict[str, Any]] = {}
     if resume and out_path is not None and out_path.is_file():
         prev = json.loads(out_path.read_text(encoding="utf-8"))
+        if (prev.get("memory_digest") != memory_digest
+                or prev.get("release_id") != release_id or prev.get("scoring_version") != scoring_version
+                or prev.get("model") != model or prev.get("mode") != "multi-agent"
+                or prev.get("reasoning_effort") != effort or prev.get("timeout_sec") != timeout_sec
+                or prev.get("review_depth") != review_depth):
+            raise ValueError("Cannot resume a different release, scorer, model or budget")
         for item in prev.get("tasks") or []:
             if item.get("status") == "ok" and item.get("task_id"):
                 results_by_id[str(item["task_id"])] = item
 
     pending = [t for t in tasks if t["task_id"] not in results_by_id]
     write_lock = threading.Lock()
-    mem_lock = threading.Lock()
 
     def _build_report() -> dict[str, Any]:
         ordered = [results_by_id[t["task_id"]] for t in tasks if t["task_id"] in results_by_id]
@@ -1290,16 +1356,25 @@ def run_multi_agent_review_eval(
             ),
             "filtered_noise_total": sum(int(m.get("filtered_noise_count") or 0) for m in ma_rows),
         }
-        return {
+        rep: dict[str, Any] = {
             "mode": "multi-agent",
+            "release_id": release_id,
+            "timeout_sec": timeout_sec,
+            "memory_digest": memory_digest,
+            "memory_policy": "review-templates-v1" if memory_digest else "blind",
+            "official": bool(not memory_digest and release_id and tasks and len(grades) == len(tasks) and all(g.score_eligible for g in grades)),
             "model": model,
             "reasoning_effort": effort,
             "review_depth": review_depth,
+            "scoring_version": scoring_version,
             "summary": summarize_review_grades(grades, poc_details=poc_details),
             "by_risk_tier": by_risk_tier,
             "multi_agent_stats": multi_agent_stats,
             "tasks": ordered,
         }
+        if pairs:
+            rep["pair_summary"] = summarize_fix_pairs(pairs, results_by_id)
+        return rep
 
     def _run_one(entry: dict[str, Any]) -> dict[str, Any]:
         tid = entry["task_id"]
@@ -1310,34 +1385,8 @@ def run_multi_agent_review_eval(
         repo_name = str(gt.get("repo") or entry.get("repo") or "").strip().lower()
         profile = profiles.get(repo_name)
 
-        pitfall_block = ""
-        if agent_memory is not None:
-            with mem_lock:
-                _, raw_hits = agent_memory.retrieve_for_task(
-                    repo=repo_name,
-                    task_id=tid,
-                    pr_number=gt.get("pr_number"),
-                    query_text=" ".join(
-                        [
-                            str(gt.get("title") or ""),
-                            *(gt.get("changed_files") or []),
-                        ]
-                    ),
-                    paths=list(gt.get("changed_files") or []),
-                    min_score=0.5,
-                )
-            snap_ts = str(gt.get("snapshot_ts") or "")
-            causal_hits = [
-                h
-                for h in raw_hits
-                if not snap_ts or not h.get("recorded_at") or str(h["recorded_at"]) < snap_ts
-            ]
-            if causal_hits:
-                lines = ["\n\n## Historical Repository Pitfalls"]
-                for h in causal_hits:
-                    lines.append(f"- [{h.get('topic')}] {h.get('statement')}")
-                pitfall_block = "\n".join(lines)
-
+        topics = guidance.get(tid, [])
+        pitfall_block = guidance_text(topics)
         bus: MessageBus | None = None
         if trace_dir is not None:
             bus = MessageBus(trace_id=tid, trace_path=trace_dir / f"{tid}.messages.jsonl")
@@ -1376,7 +1425,7 @@ def run_multi_agent_review_eval(
                 except Exception as poc_exc:
                     poc_detail = {"verified": False, "error": str(poc_exc)}
                     poc_ok = False
-            grade = grade_review_verdict(verdict, gt, poc_verified=poc_ok)
+            grade = grade_review_verdict(verdict, gt, poc_verified=poc_ok, scoring_version=scoring_version, poc_detail=poc_detail)
             row: dict[str, Any] = {
                 "task_id": tid,
                 "status": "ok",
@@ -1384,6 +1433,7 @@ def run_multi_agent_review_eval(
                 "grade": grade.to_dict(),
                 "poc_verified": poc_ok,
                 "poc_detail": poc_detail,
+                "guidance_topics": topics,
                 "risk_assessment": trace["risk_assessment"],
                 "multi_agent": trace["multi_agent"],
                 "hitl_events": trace.get("hitl_events", []),
@@ -1536,15 +1586,17 @@ def reverify_review_report(
     task_ids: list[str] | None = None,
     local_only: bool = True,
     timeout_sec: int = 180,
+    scoring_version: str = "v3",
     out_path: Path | None = None,
 ) -> dict[str, Any]:
     """Re-verify saved PoCs offline (zero LLM tokens) and recompute grades & dual metrics."""
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    manifest = json.loads((packages_dir / "manifest.json").read_text(encoding="utf-8"))
+    selected, pairs, release_id = select_review_tasks(packages_dir, task_ids=task_ids)
+    if release_id and (release_id != report.get("release_id") or scoring_version != "v5"):
+        raise ValueError("Report and frozen release must match and use v5")
     pkg_map = {
         str(t["task_id"]): _resolve_review_pkg_dir(t.get("package_dir"), str(t["task_id"]), packages_dir)
-        for t in (manifest.get("tasks") or [])
-        if t.get("status") == "ok" and t.get("task_id")
+        for t in selected
     }
 
     wanted = set(task_ids) if task_ids else None
@@ -1562,7 +1614,9 @@ def reverify_review_report(
             updated_tasks.append(dict(item))
             continue
 
-        pkg_dir = pkg_map.get(tid) or (packages_dir / tid)
+        if tid not in pkg_map:
+            raise ValueError(f"Task not in selected packages: {tid}")
+        pkg_dir = pkg_map[tid]
         gt = json.loads((pkg_dir / "ground_truth.json").read_text(encoding="utf-8"))
         verdict = ReviewVerdict.from_dict(item["verdict"])
 
@@ -1585,7 +1639,17 @@ def reverify_review_report(
             poc_ok = False
             row["poc_reverified"] = False
 
-        grade = grade_review_verdict(verdict, gt, poc_verified=poc_ok)
+        grade = grade_review_verdict(verdict, gt, poc_verified=poc_ok, scoring_version=scoring_version, poc_detail=poc_detail)
+        previous = item.get("grade") or {}
+        if scoring_version == "v5" and grade.score_eligible and (
+            previous.get("adjudication_reason") in {
+                "possible_independent_regression", "outside_reference_anchors", "inconsistent_replay",
+            }
+            or item.get("poc_outcome") in {"persists_after_fix", "refuted_by_fix"}
+        ):
+            grade.needs_adjudication = True
+            grade.score_eligible = False
+            grade.adjudication_reason = "inconsistent_replay"
         row["poc_verified"] = poc_ok
         row["poc_detail"] = poc_detail
         row["poc_outcome"] = classify_poc_outcome(poc_detail)
@@ -1596,12 +1660,22 @@ def reverify_review_report(
         poc_details.append(poc_detail)
 
     out_report: dict[str, Any] = {
-        **{k: v for k, v in report.items() if k not in {"summary", "tasks"}},
+        **{k: v for k, v in report.items() if k not in {"summary", "tasks", "pair_summary"}},
         "source_report": str(report_path),
+        "official": bool(
+            report.get("official") is True and release_id and report.get("scoring_version") == "v5"
+            and grades and len(grades) == len(selected) == len(report["tasks"])
+            and {grade.task_id for grade in grades} == set(pkg_map)
+            and all(grade.score_eligible for grade in grades)
+        ),
         "local_only": local_only,
+        "scoring_version": scoring_version,
         "summary": summarize_review_grades(grades, poc_details=poc_details),
         "tasks": updated_tasks,
     }
+    if pairs:
+        by_id = {str(t["task_id"]): t for t in updated_tasks if t.get("task_id")}
+        out_report["pair_summary"] = summarize_fix_pairs(pairs, by_id)
     if out_path is not None:
         atomic_write_json(out_path, out_report)
     return out_report

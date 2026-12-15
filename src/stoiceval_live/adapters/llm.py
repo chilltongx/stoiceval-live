@@ -181,6 +181,110 @@ class OpenAICompatibleProvider:
         )
 
 
+class GeminiStudioProvider:
+    """Zero-dependency official Google AI Studio / Gemini API structured-output provider.
+
+    Uses `GEMINI_API_KEY` or `GOOGLE_API_KEY` (never reads `STOICEVAL_API_KEY` or
+    `OPENAI_API_KEY` so Ultra API credits stay strictly isolated from proxy credentials).
+    """
+
+    DEFAULT_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+    DEFAULT_MODEL = "gemini-4-hydrogen"
+    ESCALATION_MODEL = "gemini-4-neon"
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        api_base: str | None = None,
+        max_retries: int = 5,
+    ) -> None:
+        self.api_key = (
+            api_key
+            or os.environ.get("GEMINI_API_KEY")
+            or os.environ.get("GOOGLE_API_KEY")
+            or ""
+        ).strip()
+        base = api_base or os.environ.get("GEMINI_API_BASE") or self.DEFAULT_API_BASE
+        self.api_base = base.rstrip("/")
+        self.max_retries = max(1, max_retries)
+
+    def _post_generate(self, model: str, payload: dict[str, Any], timeout_sec: int) -> dict[str, Any]:
+        if not self.api_key:
+            raise RuntimeError("Missing Gemini API key: set GEMINI_API_KEY or GOOGLE_API_KEY")
+        clean_model = model.removeprefix("models/")
+        url = f"{self.api_base}/models/{clean_model}:generateContent"
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.api_key,
+        }
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries):
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                last_exc = exc
+                err_body = exc.read().decode("utf-8", errors="replace")[:500]
+                if exc.code in {400, 401, 403, 404, 422}:
+                    raise RuntimeError(f"Gemini HTTP {exc.code}: {err_body}") from exc
+                if attempt + 1 >= self.max_retries:
+                    raise RuntimeError(f"Gemini HTTP {exc.code}: {err_body}") from exc
+                time.sleep(min(2.0**attempt, 16.0))
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ssl.SSLError) as exc:
+                last_exc = exc
+                if attempt + 1 >= self.max_retries:
+                    raise RuntimeError(f"Gemini request failed: {exc}") from exc
+                time.sleep(min(2.0**attempt, 16.0))
+        raise RuntimeError(f"Gemini request failed: {last_exc}")
+
+    def structured_turn(
+        self,
+        *,
+        prompt: str,
+        instructions: str,
+        output_schema: dict[str, Any],
+        model: str,
+        effort: str = "high",
+        timeout_sec: int = 240,
+    ) -> TurnResult:
+        schema_hint = (
+            instructions
+            + "\n\nReturn ONLY a single valid JSON object strictly conforming to this JSON Schema "
+            "(use the exact property names, enum values, and types):\n"
+            + json.dumps(output_schema, ensure_ascii=False)
+        )
+        payload: dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": schema_hint}]},
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json"},
+        }
+        resp = self._post_generate(model, payload, timeout_sec)
+        candidates = resp.get("candidates") or []
+        if not candidates:
+            raise RuntimeError("Gemini returned empty candidates")
+        parts = ((candidates[0].get("content") or {}).get("parts")) or []
+        text = "\n".join(
+            str(p.get("text"))
+            for p in parts
+            if isinstance(p, dict) and p.get("text") and not p.get("thought")
+        )
+        data = _extract_json_object(text)
+        um = resp.get("usageMetadata") or {}
+        usage = {
+            "prompt_tokens": int(um.get("promptTokenCount") or 0),
+            "completion_tokens": int(um.get("candidatesTokenCount") or 0),
+            "total_tokens": int(um.get("totalTokenCount") or 0),
+        }
+        return TurnResult(
+            data=data,
+            usage=usage,
+            metadata={"provider": "gemini-studio", "model": model, "effort": effort},
+        )
+
+
 def _safe_resolve_under(root: Path, rel_path: str) -> Path:
     root_resolved = root.resolve()
     candidate = (root_resolved / rel_path).resolve()

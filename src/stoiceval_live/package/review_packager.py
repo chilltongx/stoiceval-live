@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -15,7 +16,7 @@ import tomllib
 from typing import Any
 
 from stoiceval_live.select.review_miner import ReviewSnapshotCandidate
-from stoiceval_live.utils import atomic_write_json
+from stoiceval_live.utils import atomic_write_json, format_iso, parse_instant, sha256_file
 
 CONSTITUTION_DOCS: tuple[str, ...] = (
     "CONTRIBUTING.md",
@@ -62,12 +63,31 @@ def strip_pr_boilerplate(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
 
 
-# A high placeholder version keeps `minversion`-style checks in the repo's own config satisfied
-# (a 0.0.0 pytest fails its own `minversion = "2.0"`).
-VERSION_FILE_CONTENT = (
-    '__version__ = version = "999.0.0+stoiceval"\n'
-    '__version_tuple__ = version_tuple = (999, 0, 0, "stoiceval")\n'
-)
+def _scm_compat_version(repo: Path, base: str, cutoff: str) -> tuple[str, tuple, str]:
+    """Use an ancestor tag visible at review time, never a synthetic upper bound."""
+    fallback = ("0.0.0+stoiceval", (0, 0, 0, "stoiceval"), "unverified_fallback")
+    git = ["git", "-C", str(repo)]
+    result = subprocess.run(
+        [*git, "describe", "--tags", "--abbrev=0", "--match", "[0-9]*", "--match", "v[0-9]*", base],
+        text=True,
+        capture_output=True,
+    )
+    tag = result.stdout.strip()
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(\.?dev\d+|a\d+|b\d+|rc\d+)?", tag)
+    if result.returncode or not match:
+        return fallback
+    created = subprocess.check_output(
+        [*git, "for-each-ref", "--format=%(creatordate:iso-strict)", f"refs/tags/{tag}"], text=True
+    ).strip()
+    try:
+        if parse_instant(created) > parse_instant(cutoff):
+            return fallback
+    except ValueError:
+        return fallback
+    parts = tuple(int(value) for value in match.groups()[:3])
+    if match[4]:
+        parts += (match[4].lstrip("."),)
+    return tag.removeprefix("v"), parts, "ancestor_tag"
 
 
 def _detect_scm_version_file(git_repo: Path, base_sha: str) -> str | None:
@@ -87,9 +107,12 @@ def _detect_scm_version_file(git_repo: Path, base_sha: str) -> str | None:
     return str(rel) if rel else None
 
 
-def _write_base_archive(git_repo: Path, effective_base: str, out_path: Path) -> None:
+def _write_base_archive(
+    git_repo: Path, effective_base: str, out_path: Path, cutoff: str
+) -> dict[str, str] | None:
     """Write deterministic base.tar.gz, injecting the setuptools_scm version file when needed."""
     version_rel = _detect_scm_version_file(git_repo, effective_base)
+    version_info = None
     with out_path.open("wb") as raw:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=5) as packed:
             with subprocess.Popen(
@@ -102,14 +125,27 @@ def _write_base_archive(git_repo: Path, effective_base: str, out_path: Path) -> 
                 else:
                     seen_version = False
                     with tarfile.open(fileobj=proc.stdout, mode="r|") as tin:
-                        with tarfile.open(fileobj=packed, mode="w|", format=tarfile.PAX_FORMAT) as tout:
+                        with tarfile.open(
+                            fileobj=packed, mode="w|", format=tarfile.PAX_FORMAT
+                        ) as tout:
                             for member in tin:
                                 if member.name == version_rel:
                                     seen_version = True
                                 fileobj = tin.extractfile(member) if member.isreg() else None
                                 tout.addfile(member, fileobj)
                             if not seen_version:
-                                data = VERSION_FILE_CONTENT.encode("utf-8")
+                                version, parts, origin = _scm_compat_version(
+                                    git_repo, effective_base, cutoff
+                                )
+                                version_info = {
+                                    "path": version_rel,
+                                    "value": version,
+                                    "origin": origin,
+                                }
+                                data = (
+                                    f"__version__ = version = {version!r}\n"
+                                    f"__version_tuple__ = version_tuple = {parts!r}\n"
+                                ).encode()
                                 info = tarfile.TarInfo(version_rel)
                                 info.size = len(data)
                                 info.mtime = 0
@@ -117,6 +153,7 @@ def _write_base_archive(git_repo: Path, effective_base: str, out_path: Path) -> 
                                 tout.addfile(info, io.BytesIO(data))
                 if proc.wait() != 0:
                     raise RuntimeError("git archive failed for review effective_base")
+    return version_info
 
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@", re.MULTILINE)
@@ -185,7 +222,195 @@ def _resolve_effective_base(git_repo: Path, base_sha: str, head_sha: str) -> str
     resolved = proc.stdout.strip()
     if proc.returncode == 0 and resolved:
         return resolved
-    return base_sha
+    raise ValueError("Cannot establish a common base for this review snapshot")
+
+
+def _context_policy(candidate: ReviewSnapshotCandidate) -> str:
+    try:
+        snapshot = parse_instant(candidate.snapshot_ts)
+        if candidate.body_edited_after_snapshot or (
+            candidate.last_edited_at and parse_instant(candidate.last_edited_at) > snapshot
+        ):
+            return "withheld_late_edit"
+        if candidate.last_edited_at is None:
+            return "withheld_unknown_time"
+    except ValueError:
+        return "withheld_unknown_time"
+    return "as_of_snapshot"
+
+
+_RANGES = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+
+
+class _NoRepair(ValueError):
+    """There is no attributable, independently applicable local repair."""
+
+
+def _anchor_edits(
+    delta: bytes, anchors: list[dict[str, Any]], support: dict[str, str]
+) -> list[tuple[slice, slice]]:
+    edits = []
+    pending = set(support)
+    for match in _RANGES.finditer(delta):
+        old_start, old_count = int(match[1]), int(match[2] or 1)
+        new_start, new_count = int(match[3]), int(match[4] or 1)
+        touched = False
+        for anchor in anchors:
+            line = anchor.get("line")
+            if line and old_start - 5 <= int(line) < old_start + max(1, old_count) + 5:
+                anchor["addressed_by_code"] = True
+                touched |= anchor.get("blocking") is not False
+        key = str(old_start)
+        if touched or key in pending:
+            pending.discard(key)
+            old_offset = old_start - int(old_count > 0)
+            new_offset = new_start - int(new_count > 0)
+            edits.append(
+                (
+                    slice(old_offset, old_offset + old_count),
+                    slice(new_offset, new_offset + new_count),
+                )
+            )
+    if pending:
+        raise _NoRepair("unknown_support_hunk")
+    return edits
+
+
+def _restore_moved_imports(
+    delta: bytes, edits: list[tuple[slice, slice]], original: list[bytes], target: list[bytes]
+) -> None:
+    """Keep a removed local import when the same statement was hoisted outside the anchor."""
+    removed = {
+        line.strip()
+        for old, _ in edits
+        for line in original[old]
+        if line.lstrip().startswith((b"import ", b"from "))
+    }
+    if not removed:
+        return
+    for match in _RANGES.finditer(delta):
+        if match[2] != b"0" or int(match[4] or 1) != 1:
+            continue
+        start, index = int(match[1]), int(match[3]) - 1
+        extra = (slice(start, start), slice(index, index + 1))
+        if target[index].rstrip() in removed and extra not in edits:
+            edits.append(extra)
+    edits.sort(key=lambda edit: edit[0].start)
+
+
+def _project_repair(
+    repo: Path, candidate: ReviewSnapshotCandidate, base: str, anchors: list[dict[str, Any]]
+) -> tuple[bytes, bytes, str]:
+    """Reapply the final PR (not upstream drift), then splice anchored edits in old coordinates."""
+    paths = sorted(
+        {anchor["path"] for anchor in anchors if anchor.get("path") and anchor.get("line")}
+    )
+    if not paths:
+        raise _NoRepair("no_localizable_anchor")
+    for path, support in candidate.repair_support.items():
+        source = Path(path)
+        if (
+            path not in paths
+            or set(source.parts) & {"test", "testing", "tests", "docs", "changelog"}
+            or source.stem.startswith("test_")
+            or source.stem.endswith("_test")
+            or not isinstance(support, dict)
+            or not support
+            or not all(isinstance(reason, str) and reason.strip() for reason in support.values())
+        ):
+            raise _NoRepair("invalid_support_scope")
+    try:
+        final_base = _resolve_effective_base(repo, candidate.base_sha, candidate.final_head_sha)
+    except ValueError as exc:
+        raise _NoRepair("unknown_repair_base") from exc
+    git = ["git", "-C", str(repo.resolve()), "--literal-pathspecs"]
+    head = candidate.head_sha
+    objects = subprocess.check_output(
+        [*git, "rev-parse", "--path-format=absolute", "--git-path", "objects"], text=True
+    ).strip()
+    with tempfile.TemporaryDirectory() as scratch:
+        env = dict(
+            os.environ,
+            GIT_INDEX_FILE=str(Path(scratch) / "index"),
+            GIT_OBJECT_DIRECTORY=scratch,
+            GIT_ALTERNATE_OBJECT_DIRECTORIES=objects,
+        )
+
+        def run(*args: str, content: bytes | None = None) -> bytes:
+            return subprocess.check_output([*git, *args], env=env, input=content)
+
+        diff = ["diff", "--no-renames", "--no-ext-diff", "--no-textconv"]
+        active = set(
+            os.fsdecode(
+                run(
+                    *diff,
+                    "--diff-filter=AM",
+                    "--name-only",
+                    "-z",
+                    final_base,
+                    candidate.final_head_sha,
+                    "--",
+                    *paths,
+                )
+            ).split("\0")
+        )
+        known = run("ls-tree", "-z", head, "--", *paths).split(b"\0")
+        modes = {}
+        for entry in known:
+            if entry:
+                info, _, name = entry.partition(b"\t")
+                modes[os.fsdecode(name)] = info.split()[0].decode()
+        paths = [
+            path for path in paths if path in active and modes.get(path) in {"100644", "100755"}
+        ]
+        if not paths:
+            raise _NoRepair("no_final_pr_change_on_anchor_paths")
+        if not set(candidate.repair_support) <= set(paths):
+            raise _NoRepair("unattributable_support_path")
+        run("read-tree", base)
+        proposed = run(*diff, "--binary", final_base, candidate.final_head_sha, "--", *paths)
+        applied = subprocess.run(
+            [*git, "apply", "--cached", "--whitespace=nowarn", "-"],
+            input=proposed,
+            env=env,
+            capture_output=True,
+        )
+        if applied.returncode:
+            raise _NoRepair("final_pr_does_not_apply_to_original_base")
+        updates = {}
+        for path in paths:
+            delta = run(*diff, "--cached", "-U0", head, "--", path)
+            edits = _anchor_edits(
+                delta,
+                [anchor for anchor in anchors if anchor.get("path") == path],
+                candidate.repair_support.get(path, {}),
+            )
+            if not edits:
+                continue
+            original = io.BytesIO(run("cat-file", "blob", f"{head}:{path}")).readlines()
+            target = io.BytesIO(run("cat-file", "blob", f":{path}")).readlines()
+            if path.endswith((".py", ".pyi")):
+                _restore_moved_imports(delta, edits, original, target)
+            for old_span, new_span in reversed(edits):
+                original[old_span] = target[new_span]
+            content = b"".join(original)
+            if path.endswith((".py", ".pyi")):
+                try:
+                    compile(content, path, "exec", dont_inherit=True)
+                except (SyntaxError, ValueError) as exc:
+                    raise _NoRepair("invalid_projected_python") from exc
+            updates[path] = run("hash-object", "-w", "--stdin", content=content).decode().strip()
+        if not updates or not any(
+            anchor.get("addressed_by_code") and anchor.get("blocking") is not False
+            for anchor in anchors
+        ):
+            raise _NoRepair("no_attributable_anchor_change")
+        run("read-tree", head)
+        for path, oid in updates.items():
+            run("update-index", "--cacheinfo", modes[path], oid, path)
+        post = run(*diff, "--cached", "--binary", head)
+        fixed = run(*diff, "--cached", "--binary", base)
+        return post, fixed, final_base
 
 
 def _detect_constitution_docs(git_repo: Path, base_sha: str) -> list[str]:
@@ -238,11 +463,14 @@ def build_review_package(
             )
         (stage / "pr.patch").write_bytes(patch)
 
-        _write_base_archive(git_repo, effective_base, stage / "base.tar.gz")
+        version_info = _write_base_archive(git_repo, effective_base, stage / "base.tar.gz", candidate.snapshot_ts)
 
         guides = _detect_constitution_docs(git_repo, effective_base)
-        sanitized_title = sanitize_pr_text(candidate.title)
-        sanitized_body = sanitize_pr_text(strip_pr_boilerplate(candidate.body)) or "(No description provided.)"
+        policy = _context_policy(candidate)
+        title = candidate.title if policy == "as_of_snapshot" else ""
+        body = candidate.body if policy == "as_of_snapshot" else ""
+        sanitized_title = sanitize_pr_text(title) or "Review the proposed change"
+        sanitized_body = sanitize_pr_text(strip_pr_boilerplate(body)) or "(No description provided.)"
         guide_section = (
             "\n".join(f"- `{g}`" for g in guides)
             if guides
@@ -281,23 +509,38 @@ def build_review_package(
     ]
 
     gt: dict[str, Any] = candidate.to_dict()
+    if version_info:
+        gt["scm_compat_version"] = version_info
+    gt.update(title=title, body=body, context_policy=policy)
+    for filename in ("post_review.patch", "fixed.patch", "env_smoke.json", "review_supervision.json"):
+        (dest_dir / filename).unlink(missing_ok=True)
     if (
         candidate.label == "request_changes"
         and candidate.final_head_sha
         and candidate.final_head_sha != candidate.head_sha
     ):
-        resolution = compute_anchor_resolution(
-            git_repo, candidate.head_sha, candidate.final_head_sha, list(gt.get("anchors") or [])
-        )
-        for anchor_dict, resolved in zip(gt.get("anchors") or [], resolution):
-            anchor_dict["addressed_by_code"] = resolved
-        post = subprocess.run(
-            ["git", "-C", str(git_repo), "diff", candidate.head_sha, candidate.final_head_sha],
-            capture_output=True,
-        )
-        if post.returncode == 0 and post.stdout:
-            # evaluator-only: lives at the package root, never inside blind/
-            (dest_dir / "post_review.patch").write_bytes(post.stdout)
+        for anchor in gt["anchors"]:
+            anchor["addressed_by_code"] = False if anchor.get("line") else None
+        try:
+            post, fixed, final_base = _project_repair(git_repo, candidate, effective_base, gt["anchors"])
+            if not post or not fixed or fixed == patch:
+                raise _NoRepair("no_nonempty_anchor_local_counterfactual")
+        except _NoRepair as exc:
+            for anchor in gt["anchors"]:
+                anchor["addressed_by_code"] = None
+            gt["repair_unavailable"] = str(exc)
+        else:
+            (dest_dir / "post_review.patch").write_bytes(post)
+            (dest_dir / "fixed.patch").write_bytes(fixed)
+            gt["repair"] = {
+                "kind": "same_base_projection_v2",
+                "source_base_sha": final_base,
+                "base_sha": effective_base,
+                "source_sha": candidate.final_head_sha,
+                "base_archive_sha256": sha256_file(blind_dir / "base.tar.gz"),
+                "proposal_sha256": sha256_file(blind_dir / "pr.patch"),
+                "sha256": sha256_file(dest_dir / "fixed.patch"),
+            }
     if actual_files:
         gt["changed_files"] = actual_files
     gt["effective_base_sha"] = effective_base
@@ -348,7 +591,7 @@ def build_after_fix_counterpart(
     git_repo: Path,
     dest_dir: Path,
 ) -> Path | None:
-    """Build an after-fix (`final_head_sha`) blind `merge_ready` package paired with a `request_changes` package."""
+    """Use the same public context and base; the final head is evidence, not a replacement tree."""
     gt_path = package_dir / "ground_truth.json"
     gt = json.loads(gt_path.read_text(encoding="utf-8"))
     if gt.get("label") != "request_changes":
@@ -360,24 +603,34 @@ def build_after_fix_counterpart(
     if not _anchors_support_fix_pair(list(gt.get("anchors") or [])):
         return None
 
-    after_cand = ReviewSnapshotCandidate(
-        repo=str(gt["repo"]),
-        pr_number=int(gt["pr_number"]),
-        label="merge_ready",
-        base_sha=str(gt["base_sha"]),
-        head_sha=final_head_sha,
-        snapshot_ts=str(gt.get("snapshot_ts") or ""),
-        title=str(gt.get("title") or ""),
-        body=str(gt.get("body") or ""),
-        changed_files=list(gt.get("changed_files") or []),
-        hardware=str(gt.get("hardware") or "cpu"),
-        source_url=str(gt.get("source_url") or ""),
-        final_head_sha=final_head_sha,
-        anchors=[],
-    )
-    build_review_package(after_cand, git_repo, dest_dir)
+    fixed = package_dir / "fixed.patch"
+    repair = gt.get("repair") or {}
+    if not fixed.is_file() or repair.get("base_sha") != gt.get("effective_base_sha"):
+        return None
+    if sha256_file(fixed) != repair.get("sha256") or repair.get("source_sha") != final_head_sha:
+        raise ValueError("Counterfactual does not match its repair evidence")
+    blind = dest_dir / "blind"
+    blind.mkdir(parents=True, exist_ok=True)
+    for name in ("base.tar.gz", "PR_CONTEXT.md"):
+        shutil.copyfile(package_dir / "blind" / name, blind / name)
+    shutil.copyfile(fixed, blind / "pr.patch")
+    for name in ("post_review.patch", "fixed.patch", "env_smoke.json", "review_supervision.json"):
+        (dest_dir / name).unlink(missing_ok=True)
     after_gt_path = dest_dir / "ground_truth.json"
-    after_gt = json.loads(after_gt_path.read_text(encoding="utf-8"))
+    after_gt = {key: gt[key] for key in (
+        "repo", "pr_number", "base_sha", "effective_base_sha", "title", "body", "hardware",
+        "source_url", "final_head_sha", "constitution_docs", "context_policy", "scm_compat_version",
+    ) if key in gt}
+    slug = gt["repo"].split("/")[-1].lower().replace("_", "-")
+    after_gt.update(
+        task_id=f"{slug}-pr-{gt['pr_number']}-{final_head_sha[:8]}",
+        label="merge_ready", anchors=[], head_sha=final_head_sha,
+        snapshot_ts=format_iso(parse_instant(subprocess.check_output(
+            ["git", "-C", str(git_repo), "show", "-s", "--format=%cI", final_head_sha], text=True
+        ).strip())),
+        context_cutoff_ts=gt["snapshot_ts"], projected_patch_sha256=repair["sha256"],
+        changed_files=re.findall(r"^diff --git a/.* b/(.+)$", fixed.read_text(errors="replace"), re.M),
+    )
     after_gt["pair_role"] = "after_fix"
     after_gt["pair_origin_task_id"] = str(gt.get("task_id") or package_dir.name)
     after_gt["pair_origin_head_sha"] = head_sha

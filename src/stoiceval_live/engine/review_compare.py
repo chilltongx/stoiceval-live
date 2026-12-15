@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 from pathlib import Path
 from typing import Any
 
 from stoiceval_live.adapters.llm import StructuredLLMProvider
 from stoiceval_live.config import RepoProfile
+from stoiceval_live.engine.cost_hillclimb import (
+    estimate_usage_cost_usd,
+    resolve_model_pricing,
+)
+from stoiceval_live.engine.review_diagnostics import (
+    compute_noise_floor,
+    diagnose_review_reports,
+)
 from stoiceval_live.engine.review_pipeline import run_multi_agent_review_eval
 from stoiceval_live.memory.pitfall_memory import PitfallMemoryStore
 from stoiceval_live.runtime.review_grader import (
@@ -35,7 +44,12 @@ def _extract_usage_tokens(usage: Any) -> int:
     return p_val + c_val
 
 
-def compute_subset_metrics(tasks: list[dict[str, Any]]) -> dict[str, Any]:
+def compute_subset_metrics(
+    tasks: list[dict[str, Any]],
+    *,
+    model: str | None = None,
+    pricing_table: dict[str, dict[str, float]] | None = None,
+) -> dict[str, Any]:
     """Compute objective grading, PoC, localization, noise-filtering, and cost metrics."""
     ok_items = [
         item
@@ -49,8 +63,12 @@ def compute_subset_metrics(tasks: list[dict[str, Any]]) -> dict[str, Any]:
     poc_details = [item.get("poc_detail") for item in ok_items]
     summary = summarize_review_grades(grades, poc_details=poc_details)
 
-    exact_decision_count = sum(1 for g in grades if g.decision_score >= 1.0)
-    blocking_grades = [g for g in grades if g.ground_truth_label != "merge_ready"]
+    exact_decision_count = sum(
+        grade.predicted_decision == grade.ground_truth_label
+        or (grade.ground_truth_label == "reverted" and grade.predicted_decision != "merge_ready")
+        for grade in grades if grade.score_eligible
+    )
+    blocking_grades = [g for g in grades if g.score_eligible and g.ground_truth_label != "merge_ready"]
     avg_localization_score = (
         round(sum(g.localization_score for g in blocking_grades) / len(blocking_grades), 4)
         if blocking_grades
@@ -59,7 +77,7 @@ def compute_subset_metrics(tasks: list[dict[str, Any]]) -> dict[str, Any]:
     poc_verified_count = sum(
         1
         for item, grade in zip(ok_items, grades)
-        if bool(item.get("poc_verified")) or bool(grade.poc_verified)
+        if grade.score_eligible and (bool(item.get("poc_verified")) or bool(grade.poc_verified))
     )
     total_tokens = sum(_extract_usage_tokens(item.get("usage")) for item in ok_items)
     total_seconds = round(
@@ -77,6 +95,19 @@ def compute_subset_metrics(tasks: list[dict[str, Any]]) -> dict[str, Any]:
         if isinstance(item.get("multi_agent"), dict)
     )
 
+    pricing, _ = resolve_model_pricing(model or "", pricing_table) if (model or pricing_table) else (None, "unknown")
+    total_cost_usd: float | None = None
+    cost_per_task_cents: float | None = None
+    if pricing is not None:
+        acc = 0.0
+        for item in ok_items:
+            c = estimate_usage_cost_usd(item.get("usage"), pricing)
+            if c is not None:
+                acc += c
+        total_cost_usd = round(acc, 6)
+        if ok_items:
+            cost_per_task_cents = round((acc / len(ok_items)) * 100.0, 4)
+
     return {
         **summary,
         "exact_decision_count": exact_decision_count,
@@ -85,6 +116,8 @@ def compute_subset_metrics(tasks: list[dict[str, Any]]) -> dict[str, Any]:
         "total_tokens": total_tokens,
         "total_seconds": total_seconds,
         "filtered_noise_total": filtered_noise_total,
+        "total_cost_usd": total_cost_usd,
+        "cost_per_task_cents": cost_per_task_cents,
     }
 
 
@@ -103,6 +136,8 @@ def _compute_deltas(base: dict[str, Any], multi: dict[str, Any]) -> dict[str, An
         "filtered_noise_total",
         "total_tokens",
         "total_seconds",
+        "total_cost_usd",
+        "cost_per_task_cents",
     )
     deltas: dict[str, Any] = {}
     for key in numeric_keys:
@@ -119,9 +154,16 @@ def _compute_deltas(base: dict[str, Any], multi: dict[str, Any]) -> dict[str, An
 def _build_subset_comparison(
     base_tasks: list[dict[str, Any]],
     multi_tasks: list[dict[str, Any]],
+    *,
+    base_model: str | None = None,
+    multi_model: str | None = None,
+    pricing_table: dict[str, dict[str, float]] | None = None,
 ) -> dict[str, Any]:
-    base_metrics = compute_subset_metrics(base_tasks)
-    multi_metrics = compute_subset_metrics(multi_tasks)
+    base_metrics = compute_subset_metrics(base_tasks, model=base_model, pricing_table=pricing_table)
+    multi_metrics = compute_subset_metrics(multi_tasks, model=multi_model, pricing_table=pricing_table)
+    if not base_tasks and not multi_tasks:
+        for metrics in (base_metrics, multi_metrics):
+            metrics.update(percentage_score=None, mean_task_percentage=None)
     return {
         "count": len(base_tasks),
         "baseline": base_metrics,
@@ -176,6 +218,120 @@ def compute_paired_bootstrap_stats(
     }
 
 
+def compute_hierarchical_bootstrap_stats(
+    baseline_reports: list[dict[str, Any]],
+    multi_reports: list[dict[str, Any]],
+    *,
+    n_resamples: int = 5000,
+    seed: int = 42,
+    expected_delta: float | None = None,
+) -> dict[str, Any]:
+    """Compute 2-level (tasks x replicate runs) paired bootstrap 95% CI and noise-floor check."""
+    if not baseline_reports or not multi_reports:
+        raise ValueError("Both baseline_reports and multi_reports must be non-empty")
+
+    def _ok_map(rep: dict[str, Any]) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for item in rep.get("tasks") or []:
+            if (
+                isinstance(item, dict)
+                and item.get("task_id")
+                and item.get("status") == "ok"
+                and isinstance(item.get("grade"), dict)
+                and item["grade"].get("score_eligible", True)
+            ):
+                out[str(item["task_id"])] = float(
+                    item["grade"].get("normalized_score") or 0.0
+                )
+        return out
+
+    b_maps = [_ok_map(r) for r in baseline_reports]
+    m_maps = [_ok_map(r) for r in multi_reports]
+    all_maps = [*b_maps, *m_maps]
+    shared_ids = sorted(set.intersection(*(set(m.keys()) for m in all_maps))) if all_maps else []
+    n = len(shared_ids)
+    kb = len(b_maps)
+    km = len(m_maps)
+
+    if n == 0:
+        return {
+            "n": 0,
+            "baseline_replicates": kb,
+            "multi_agent_replicates": km,
+            "sampling_level": "two_level_tasks_x_runs" if (kb > 1 or km > 1) else "tasks_only",
+            "mean_delta": 0.0,
+            "ci_95_low": 0.0,
+            "ci_95_high": 0.0,
+            "one_sided_p_value": 1.0,
+            "combined_mde_95": 0.0,
+            "exceeds_noise_floor": False,
+        }
+
+    b_scores = [[m[tid] for m in b_maps] for tid in shared_ids]
+    m_scores = [[m[tid] for m in m_maps] for tid in shared_ids]
+    task_deltas = [
+        (sum(ms) / km) - (sum(bs) / kb) for bs, ms in zip(b_scores, m_scores)
+    ]
+    obs_mean = sum(task_deltas) / n
+
+    rng = random.Random(seed)
+    boot_means: list[float] = []
+    for _ in range(n_resamples):
+        total = 0.0
+        for _t in range(n):
+            idx = rng.randrange(n)
+            bs = b_scores[idx]
+            ms = m_scores[idx]
+            b_mean = (
+                bs[0]
+                if kb == 1
+                else sum(bs[rng.randrange(kb)] for _ in range(kb)) / kb
+            )
+            m_mean = (
+                ms[0]
+                if km == 1
+                else sum(ms[rng.randrange(km)] for _ in range(km)) / km
+            )
+            total += m_mean - b_mean
+        boot_means.append(total / n)
+    boot_means.sort()
+    low_idx = max(0, int(0.025 * (n_resamples - 1)))
+    high_idx = min(n_resamples - 1, int(0.975 * (n_resamples - 1)))
+
+    if obs_mean > 0:
+        ge_count = 0
+        for _ in range(n_resamples):
+            perm_sum = sum(d if rng.random() < 0.5 else -d for d in task_deltas)
+            if (perm_sum / n) >= obs_mean - 1e-12:
+                ge_count += 1
+        p_val = (ge_count + 1) / (n_resamples + 1)
+    else:
+        p_val = 1.0
+
+    b_noise = compute_noise_floor(baseline_reports, expected_delta=expected_delta) if kb >= 2 else None
+    m_noise = compute_noise_floor(multi_reports, expected_delta=expected_delta) if km >= 2 else None
+    var_sum = 0.0
+    if b_noise is not None:
+        var_sum += (float(b_noise["noise_sigma"]) ** 2) / kb
+    if m_noise is not None:
+        var_sum += (float(m_noise["noise_sigma"]) ** 2) / km
+    combined_mde_95 = round(1.96 * math.sqrt(var_sum), 2) if var_sum > 0 else 0.0
+    exceeds_noise_floor = bool(abs(obs_mean) > combined_mde_95) if var_sum > 0 else None
+
+    return {
+        "n": n,
+        "baseline_replicates": kb,
+        "multi_agent_replicates": km,
+        "sampling_level": "two_level_tasks_x_runs" if (kb > 1 or km > 1) else "tasks_only",
+        "mean_delta": round(obs_mean, 2),
+        "ci_95_low": round(boot_means[low_idx], 2),
+        "ci_95_high": round(boot_means[high_idx], 2),
+        "one_sided_p_value": round(p_val, 4),
+        "combined_mde_95": combined_mde_95,
+        "exceeds_noise_floor": exceeds_noise_floor,
+    }
+
+
 def compare_review_reports(
     baseline_report: dict[str, Any],
     multi_agent_report: dict[str, Any],
@@ -184,6 +340,11 @@ def compare_review_reports(
     pairs: list[dict[str, str]] | None = None,
     baseline_label: str | None = None,
     multi_agent_label: str | None = None,
+    baseline_replicates: list[dict[str, Any]] | None = None,
+    multi_agent_replicates: list[dict[str, Any]] | None = None,
+    expected_delta: float | None = None,
+    pricing_table: dict[str, dict[str, float]] | None = None,
+    include_diagnostics: bool = True,
 ) -> dict[str, Any]:
     """Compare Single-Agent baseline vs Multi-Agent report on Full and optional Clean subsets."""
     base_by_id = {
@@ -196,12 +357,51 @@ def compare_review_reports(
         for t in (multi_agent_report.get("tasks") or [])
         if t.get("task_id")
     }
-    shared_ids = sorted(set(base_by_id.keys()) & set(multi_by_id.keys()))
+    reports = [baseline_report, multi_agent_report, *(baseline_replicates or []), *(multi_agent_replicates or [])]
+    for key in ("release_id", "scoring_version", "memory_digest"):
+        if len({report.get(key) for report in reports}) > 1:
+            raise ValueError(f"Incomparable review reports: {key} differs")
+    eligible_sets = [
+        {
+            str(row["task_id"]) for row in report.get("tasks", [])
+            if row.get("task_id") and row.get("status") == "ok" and row.get("grade")
+            and row["grade"].get("score_eligible", True)
+            and not row["grade"].get("needs_adjudication")
+        }
+        for report in reports
+    ]
+    held = {
+        str(row["task_id"]) for report in reports for row in report.get("tasks", [])
+        if row.get("task_id") and row.get("grade") and (
+            not row["grade"].get("score_eligible", True) or row["grade"].get("needs_adjudication")
+        )
+    }
+    held.update(
+        str(row["task_id"]) for row in (arbitration_report or {}).get("tasks", [])
+        if row.get("task_id") and row.get("classification") == "PENDING_REVIEW"
+    )
+    matched = set.intersection(*eligible_sets) - held
+    shared_ids = sorted(matched)
+
+    def paired(report: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **report, "tasks": [
+                item for item in report.get("tasks", []) if str(item.get("task_id")) in matched
+            ],
+        }
     base_shared = [base_by_id[tid] for tid in shared_ids]
     multi_shared = [multi_by_id[tid] for tid in shared_ids]
 
+    b_model = str(baseline_report.get("model") or "")
+    m_model = str(multi_agent_report.get("model") or "")
     subsets: dict[str, Any] = {
-        "all": _build_subset_comparison(base_shared, multi_shared),
+        "all": _build_subset_comparison(
+            base_shared,
+            multi_shared,
+            base_model=b_model,
+            multi_model=m_model,
+            pricing_table=pricing_table,
+        ),
     }
 
     clean_ids: set[str] | None = None
@@ -215,6 +415,9 @@ def compare_review_reports(
         subsets["clean"] = _build_subset_comparison(
             [base_by_id[tid] for tid in clean_shared],
             [multi_by_id[tid] for tid in clean_shared],
+            base_model=b_model,
+            multi_model=m_model,
+            pricing_table=pricing_table,
         )
 
     per_task: list[dict[str, Any]] = []
@@ -266,22 +469,61 @@ def compare_review_reports(
         f"{multi_agent_report.get('model') or 'multi_agent'} (multi-agent)"
     )
 
+    b_reps = [paired(rep) for rep in (baseline_replicates or [baseline_report])]
+    m_reps = [paired(rep) for rep in (multi_agent_replicates or [multi_agent_report])]
+    if not matched:
+        sig_stats = {"n": 0, "status": "NO_ELIGIBLE_PAIRS"}
+    elif len(b_reps) > 1 or len(m_reps) > 1:
+        sig_stats = compute_hierarchical_bootstrap_stats(
+            b_reps, m_reps, expected_delta=expected_delta
+        )
+    else:
+        sig_stats = compute_paired_bootstrap_stats(per_task)
+
+    ma_win_rows = [r for r in per_task if r["winner"] == "multi_agent"]
+    fp_reduction_wins = sum(1 for r in ma_win_rows if r["ground_truth_label"] == "merge_ready")
+    recall_gain_wins = len(ma_win_rows) - fp_reduction_wins
+
     out: dict[str, Any] = {
         "baseline_label": b_label,
         "multi_agent_label": m_label,
         "shared_task_count": len(shared_ids),
+        "held_task_ids": sorted(held),
+        "release_id": baseline_report.get("release_id"),
+        "excluded_task_ids": sorted((base_by_id.keys() | multi_by_id.keys()) - set(shared_ids)),
         "head_to_head": {
             "multi_agent_wins": wins,
             "ties": ties,
             "baseline_wins": losses,
+            "fp_reduction_wins": fp_reduction_wins,
+            "recall_gain_wins": recall_gain_wins,
         },
-        "statistical_significance": compute_paired_bootstrap_stats(per_task),
+        "statistical_significance": sig_stats,
         "subsets": subsets,
         "per_task": per_task,
     }
+    if matched and (len(b_reps) >= 2 or len(m_reps) >= 2):
+        out["noise_floor"] = {
+            "baseline": compute_noise_floor(b_reps, expected_delta=expected_delta)
+            if len(b_reps) >= 2
+            else None,
+            "multi_agent": compute_noise_floor(m_reps, expected_delta=expected_delta)
+            if len(m_reps) >= 2
+            else None,
+        }
+    if include_diagnostics and matched:
+        out["diagnostics"] = diagnose_review_reports(
+            [
+                {**report, "tasks": [
+                    row for row in report.get("tasks", []) if str(row.get("task_id")) not in held
+                ]}
+                for report in (baseline_report, multi_agent_report)
+            ],
+            labels=[b_label, m_label],
+        )
     if pairs:
-        b_pairs = summarize_fix_pairs(pairs, base_by_id)
-        m_pairs = summarize_fix_pairs(pairs, multi_by_id)
+        b_pairs = summarize_fix_pairs(pairs, {tid: base_by_id[tid] for tid in shared_ids})
+        m_pairs = summarize_fix_pairs(pairs, {tid: multi_by_id[tid] for tid in shared_ids})
         b_rate = b_pairs.get("pair_discrimination_rate")
         m_rate = m_pairs.get("pair_discrimination_rate")
         delta_rate = (
@@ -334,8 +576,15 @@ def _render_subset_table(title: str, sub: dict[str, Any]) -> list[str]:
         f"| Filtered Noise Findings | {b.get('filtered_noise_total', 0)} | {m.get('filtered_noise_total', 0)} | {_fmt_delta(d.get('filtered_noise_total'))} |",
         f"| Total Tokens | {b.get('total_tokens', 0)} | {m.get('total_tokens', 0)} | {_fmt_delta(d.get('total_tokens'))} |",
         f"| Total Seconds | {_fmt_num(b.get('total_seconds'), 's')} | {_fmt_num(m.get('total_seconds'), 's')} | {_fmt_delta(d.get('total_seconds'), 's')} |",
-        "",
     ]
+    if b.get("total_cost_usd") is not None or m.get("total_cost_usd") is not None:
+        lines.append(
+            f"| Estimated Cost (USD) | ${_fmt_num(b.get('total_cost_usd'))} | ${_fmt_num(m.get('total_cost_usd'))} | {_fmt_delta(d.get('total_cost_usd'), '$')} |"
+        )
+        lines.append(
+            f"| Cost / Task (¢) | {_fmt_num(b.get('cost_per_task_cents'), '¢')} | {_fmt_num(m.get('cost_per_task_cents'), '¢')} | {_fmt_delta(d.get('cost_per_task_cents'), '¢')} |"
+        )
+    lines.append("")
     return lines
 
 
@@ -351,7 +600,7 @@ def render_comparison_markdown(
         f"- **Statistical Significance**: Mean Δ **{_fmt_delta(sig.get('mean_delta'), '%')}** "
         f"(95% Bootstrap CI: [{_fmt_delta(sig.get('ci_95_low'), '%')}, {_fmt_delta(sig.get('ci_95_high'), '%')}], "
         f"one-sided p={sig.get('one_sided_p_value', 1.0):.4f})"
-        if sig
+        if sig.get("n")
         else ""
     )
     parts = [
@@ -364,7 +613,34 @@ def render_comparison_markdown(
     ]
     if sig_line:
         parts.append(sig_line)
+    if comparison.get("held_task_ids"):
+        parts.append(f"- Pending review excludes {len(comparison['held_task_ids'])} task(s) from both arms.")
+    if not comparison["shared_task_count"]:
+        parts.append("No eligible pairs remain. Scores and significance are unavailable.")
+    if h2h.get("multi_agent_wins", 0) > 0:
+        parts.append(
+            f"- **Gain Attribution**: {h2h.get('fp_reduction_wins', 0)}/{h2h['multi_agent_wins']} "
+            f"Multi-Agent wins from `merge_ready` false-block elimination, "
+            f"{h2h.get('recall_gain_wins', 0)}/{h2h['multi_agent_wins']} from blocking-defect recall."
+        )
     parts.append("")
+
+    diag = comparison.get("diagnostics")
+    if isinstance(diag, dict) and (diag.get("findings") or []):
+        parts.extend(
+            [
+                f"## Automated Diagnostics (`{diag.get('health', 'WARN')}`)",
+                "",
+            ]
+        )
+        for f in diag["findings"]:
+            parts.append(f"- **[{f['severity'].upper()}] `{f['code']}`** ({f['report']}): {f['message']}")
+        if diag.get("all_fail_count", 0) > 0:
+            parts.append(
+                f"- **Action**: {diag['all_fail_count']} shared task(s) failed in both arms — "
+                "route to `stoiceval-live review-arbitrate`."
+            )
+        parts.append("")
 
     subsets = comparison["subsets"]
     parts.extend(_render_subset_table("Full Benchmark", subsets["all"]))
@@ -429,6 +705,7 @@ def run_single_vs_multi_compare(
     model: str,
     effort: str = "medium",
     multi_depth: str = "deep",
+    scoring_version: str = "v5",
     voter_count: int = 2,
     max_panel_workers: int = 2,
     repo_profiles: dict[str, RepoProfile] | None = None,
@@ -454,6 +731,7 @@ def run_single_vs_multi_compare(
         model=model,
         effort=effort,
         review_depth="quick",
+        scoring_version=scoring_version,
         repo_profiles=repo_profiles,
         task_ids=task_ids,
         verify_poc=verify_poc,
@@ -471,6 +749,7 @@ def run_single_vs_multi_compare(
         model=model,
         effort=effort,
         review_depth=multi_depth,
+        scoring_version=scoring_version,
         repo_profiles=repo_profiles,
         voter_count=voter_count,
         max_panel_workers=max_panel_workers,

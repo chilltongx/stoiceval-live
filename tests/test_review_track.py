@@ -38,6 +38,7 @@ from stoiceval_live.select.review_miner import (
 )
 from stoiceval_live.supervision.review_gates import (
     _normalize_curation_decision,
+    arbitrate_review_reports,
     arbitrate_review_trials,
     supervise_review_package,
 )
@@ -567,6 +568,35 @@ def test_supervise_review_package_caching_and_memory(tmp_path: Path) -> None:
     assert rec1["distilled_fact_id"] in rec2["retrieved_pitfall_ids"]
 
 
+def test_review_arbitration_cannot_override_a_dispute_from_an_earlier_repeat(tmp_path: Path) -> None:
+    from stoiceval_live.utils import atomic_write_json
+
+    folder = tmp_path / "task"
+    folder.mkdir()
+    atomic_write_json(tmp_path / "manifest.json", {
+        "tasks": [{"task_id": "task", "package_dir": str(folder), "status": "ok"}]
+    })
+    paths = []
+    for index, eligible in enumerate([False, True]):
+        grade = {
+            "task_id": "task", "predicted_decision": "request_changes", "total_score": int(eligible),
+            "anchor_hit": True, "score_eligible": eligible, "needs_adjudication": not eligible,
+            "adjudication_reason": None if eligible else "possible_independent_regression",
+        }
+        target = tmp_path / f"report-{index}.json"
+        atomic_write_json(target, {
+            "model": "repeated", "release_id": "fixture", "scoring_version": "v5",
+            "tasks": [{"task_id": "task", "status": "ok", "grade": grade}],
+        })
+        paths.append(target)
+    judge = _MockStructuredLLM([])
+    report = arbitrate_review_reports(tmp_path, paths, llm=judge)
+    assert report["summary"]["score_eligible"] == 0 and not judge.calls
+    assert report["tasks"][0]["classification"] == "PENDING_REVIEW"
+    assert report["tasks"][0]["evidence"] == ["possible_independent_regression"]
+    assert not (folder / "review_arbitration.json").exists()
+
+
 def test_arbitrate_review_trials_unanimous_and_disagreement(tmp_path: Path) -> None:
     pkg = _make_sample_pkg(tmp_path, "arb", pr_number=201, label="request_changes")
     mem = PitfallMemoryStore(tmp_path / "mem")
@@ -995,7 +1025,7 @@ def test_classify_poc_outcome_and_dual_metrics() -> None:
         "a4": {"status": "ok", "verdict": {"decision": "reject"}},
     }
     pair_summary = summarize_fix_pairs(pairs, res_map)
-    assert pair_summary == {
+    legacy_keys = {
         "total_pairs": 5,
         "evaluated_pairs": 4,
         "ideal_discrimination": 1,
@@ -1004,6 +1034,14 @@ def test_classify_poc_outcome_and_dual_metrics() -> None:
         "inverted_pair": 1,
         "pair_discrimination_rate": 25.0,
     }
+    # Legacy keys are preserved verbatim; v4 adds flip-rate / pair-gated fields on top.
+    assert {k: pair_summary[k] for k in legacy_keys} == legacy_keys
+    assert pair_summary["pair_flip_rate"] == 25.0
+    assert pair_summary["ideal_with_poc"] == 0
+    assert pair_summary["pair_poc_flip_rate"] == 0.0
+    # Verdict-only results carry no grade scores -> pair-gated score is not computable.
+    assert pair_summary["pair_gated_score"] is None
+    assert pair_summary["pair_gated_percentage_score"] is None
 
 
 def test_build_after_fix_counterpart_and_reverify_report(tmp_path: Path) -> None:

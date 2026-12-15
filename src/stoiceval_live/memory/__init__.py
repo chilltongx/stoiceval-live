@@ -3,6 +3,7 @@
 from stoiceval_live.memory.pitfall_memory import (
     BilingualBM25,
     PitfallMemoryStore,
+    check_pitfall_hygiene,
     normalize_path_prefixes,
     tokenize_bilingual,
 )
@@ -10,6 +11,7 @@ from stoiceval_live.memory.pitfall_memory import (
 __all__ = [
     "BilingualBM25",
     "PitfallMemoryStore",
+    "check_pitfall_hygiene",
     "normalize_path_prefixes",
     "tokenize_bilingual",
 ]

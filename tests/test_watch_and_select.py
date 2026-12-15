@@ -141,3 +141,12 @@ def test_security_and_docs_prs_are_filtered_out() -> None:
     assert eligible_closing_issue("acme/demo", sec_pr) is None
     assert is_eligible_unlinked_pr(docs_pr) is False
     assert is_eligible_unlinked_pr(good_unlinked) is True
+
+    # Non-exploit PRs mentioning SQL SECURITY or dependency injection should NOT be falsely blocked
+    sql_sec_pr = {
+        "number": 13,
+        "title": "fix(postgres): support SQL SECURITY DEFINER and dependency injection",
+        "labels": {"nodes": [{"name": "bug"}]},
+        "closingIssuesReferences": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+    }
+    assert is_eligible_unlinked_pr(sql_sec_pr) is True

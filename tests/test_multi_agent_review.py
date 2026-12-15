@@ -119,6 +119,8 @@ def _make_task_pkg(
         "source_paths": source_paths or ["src/calc/__init__.py"],
         "test_paths": ["tests/test_calc.py"],
         "python_roots": ["src"],
+        "f2p_checks": ["tests/test_calc.py::test_upper_bound_and_nan"],
+        "p2p_checks": ["tests/test_calc.py::test_negative_clamped"],
         "checks": [
             "tests/test_calc.py::test_upper_bound_and_nan",
             "tests/test_calc.py::test_negative_clamped",
