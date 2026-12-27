@@ -580,7 +580,16 @@ def test_synthesize_maintainer_multi_json_l1_l2_and_b_trap_early_abstain(tmp_pat
     import sys as _sys
     import tarfile as _tarfile
 
-    synth_dir = Path(__file__).resolve().parents[2] / "coding-agent-eval-lab" / "datasets" / "live-pr-maintainer"
+    import pytest
+
+    synth_dir = (
+        Path(__file__).resolve().parents[2]
+        / "coding-agent-eval-lab"
+        / "datasets"
+        / "live-pr-maintainer"
+    )
+    if not (synth_dir / "synthesize_maintainer.py").is_file():
+        pytest.skip("sibling live-pr-maintainer workspace not present")
     if str(synth_dir) not in _sys.path:
         _sys.path.insert(0, str(synth_dir))
     import synthesize_maintainer as sm  # type: ignore
