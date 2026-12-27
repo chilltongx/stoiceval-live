@@ -691,12 +691,8 @@ for issue in issues:
 print(json.dumps(excerpts, ensure_ascii=False))
 PY
 set +e
-python3 -c 'import base64, sys; sys.stdout.buffer.write(base64.b64decode("{poc_b64}"))' | git apply --recount --whitespace=nowarn - >/tmp/stoiceval_apply.log 2>&1
+python3 -c 'import base64, sys; sys.stdout.buffer.write(base64.b64decode("{poc_b64}"))' | git apply --whitespace=nowarn - >/tmp/stoiceval_apply.log 2>&1
 APPLY_RC=$?
-if [ "$APPLY_RC" -ne 0 ] && command -v patch >/dev/null 2>&1; then
-  python3 -c 'import base64, sys; sys.stdout.buffer.write(base64.b64decode("{poc_b64}"))' | patch -p1 --forward --fuzz=2 --no-backup-if-mismatch >/tmp/stoiceval_apply.log 2>&1
-  APPLY_RC=$?
-fi
 echo "---APPLY_RC---"
 echo "$APPLY_RC"
 if [ "$APPLY_RC" -ne 0 ]; then

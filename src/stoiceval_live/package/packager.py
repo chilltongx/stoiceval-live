@@ -333,11 +333,8 @@ def amend_checks(source: Path, amendments_dir: Path, root: Path) -> Path:
     instruction = extra.with_name("instruction.md")
     checks_json = extra.with_name("checks.json")
     identity = hashlib.sha256(
-        (source / "tests.patch").read_bytes()
+        task_fingerprint(source).encode("ascii")
         + content.encode("utf-8")
-        + (source / "source.json").read_bytes()
-        + (source / "instruction.md").read_bytes()
-        + (source / "reference.patch").read_bytes()
         + (instruction.read_bytes() if instruction.exists() else b"")
         + (checks_json.read_bytes() if checks_json.exists() else b"")
     ).hexdigest()
@@ -364,6 +361,7 @@ def amend_checks(source: Path, amendments_dir: Path, root: Path) -> Path:
         if instruction.is_file():
             shutil.copyfile(instruction, task / "instruction.md")
         meta.setdefault("checks", []).append(test_rel)
+        meta.setdefault("test_paths", []).append(test_rel)
         if "f2p_checks" in meta:
             meta["f2p_checks"].append(test_rel)
         meta["stoiceval_added_checks"] = [

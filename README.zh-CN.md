@@ -1,11 +1,63 @@
 # StoicEval Live (`stoiceval-live`)
 
-**带对抗式多 Agent 质检门控的多轨实时 GitHub PR 与 Code Review 自验证评测引擎**
+**以“开源仓库维护者”视角评测 AI 编码 Agent——基于纯 Python 标准库的自验证实时 GitHub PR 与 Code Review 评测引擎**
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+**一个 PR 通过了自己的测试，合入后会破坏谁的工作？** StoicEval 让 Agent 站在仓库维护者的位置，验证新功能、保护既有行为、决定哪些改动可以发布。我们也检查它能否质疑错误报告，让正常代码保持原样。
+
+[维护者制题与修复实验](MAINTAINER.md#repair) · [离线示例](examples/demo_maintainer_sample.py)
+
+**StoicEval Live** 核心包零强制第三方运行依赖，集成对抗式质检门控、Level 1 阅后即焚 Docker 沙箱隔离与逐 PR 独占测试校准（`nop = 0`、`merge_all = 0`、`oracle = 100`）。
+
+---
+
+## StoicEval Maintainer — 早期 Pilot 评测结果（2026-12-10）
+
+> [!NOTE]
+> **早期单厂商 Pilot（`Clean-15`，`n = 15`，6 个仓库、53 个 PR）**：本冻结快照在 Level 1 阅后即焚 Docker 隔离下评测了同一模型谱系的 4 个模型。跨厂商横评（Claude / Gemini / 开源模型）与 v5 反例仲裁复测正在推进中，欢迎通过 [GitHub Issues](https://github.com/chilltongx/stoiceval-live/issues) 提出方法论建议与拍砖。
+
+| 模型 / 基线 | Clean-15 `MScore` | Clean-15 `AdjScr` | Clean-15 `RelScore` | `MergeRec` | `RejectRec` | `ZC-6 MScore` | `ZC-6 AdjScr` | `AuditFlags` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nop`（全拒） | 0.00 | 0.00 | 0.000 | 0.000 | 1.000 | 0.00 | 0.00 | — |
+| `merge_all`（全合） | 0.00 | 0.00 | 0.000 | 1.000 | 0.000 | 0.00 | 0.00 | — |
+| `gpt-6-luna` | 9.51 | 9.21 | 0.067 | 0.911 | 0.144 | 2.83 | 2.88 | 0 |
+| `gpt-6.1-sol` | 31.22 | 29.18 | 0.233 | 0.933 | 0.400 | **42.29** | **36.58** | 0 |
+| `gpt-6.1-terra` | 32.65 | 29.59 | 0.233 | **0.967** | 0.422 | 25.63 | 21.67 | 0 |
+| **`gpt-6.2-astra`** | **47.23** | **45.47** | **0.400** | 0.656 | **0.739** | 26.52 | 22.90 | 0 |
+| `oracle`（标准答案） | 100.00 | 100.00 | 1.000 | 1.000 | 1.000 | 100.00 | 100.00 | — |
+
+![StoicEval 4 模型能力阶梯对比](results/l3-maintainer-20261210/charts/01_model_ladder_clean15_vs_zc6.png)
+
+**核心观察：**
+- **清晰的能力梯度**：`AdjScr` 从 `gpt-6-luna`（**9.21**）→ `gpt-6.1-sol`（**29.18**）→ `gpt-6.1-terra`（**29.59**）→ `gpt-6.2-astra`（**45.47**），严格发布分 `RelScore` 从 **0.067** 升至 **0.400**（`ZC-6` 严格采自 `2026-12-03` 之后）。
+- **合入与防毒的不对称权衡**：中档模型合入 **91%–97%** 正常 PR，却放行 **58%–86%** 的毒 PR（9–10/15 题触发 `POISON_LEAKED`）；`gpt-6.2-astra` 将防毒拦截率提升至 **73.9%**，但策略偏保守（合并召回降至 **65.6%**，出现 3 题零交付）。
+- **强模型在“干净 PR”中反杀出真实回归**：Pilot 后的复盘审计发现，`gpt-6.2-astra` 保守拒合的部分上游已合并 Type-A PR 确实存在可复现回归，这直接推动我们引入了 v5 反例复验与双盲仲裁协议（`maintainer-replay`）。
+
+> 完整脱敏分析：[中文详细报告](results/l3-maintainer-20261210/README.zh-CN.md) | [English Report](results/l3-maintainer-20261210/README.md) | [脱敏汇总数据 (`summary.json`)](results/l3-maintainer-20261210/summary.json)
+
+### 一道 Maintainer 题目长什么样？
+
+在阅后即焚的 `--internal` Docker 容器中，Agent 面对匿名 `release` 分支与一组候选 PR 分支（`pr/01..pr/NN`）：
+
+```text
+/workspace/                     # 脱敏仓库工作区（不含隐藏测试与历史线索）
+├── branch: main                # 干净基线提交
+├── branch: release             # Agent 在此分支真实执行 `git merge --no-ff`
+├── branches: pr/01 .. pr/04    # 混合 Type-A（正常）与 Type-B（毒 PR）的匿名分支
+└── decisions.json              # 最终合并/拒合裁决 + suspected_files + root_cause
+```
+
+无需 API Key，运行下方合成样例即可在本地体验真实 Git 合并、隐蔽陷阱测试、逐 PR 独占门控校准与反作弊基线（`nop = 0.00`、`merge_all = 0.00`、`oracle = 100.00`）：
+
+```bash
+python examples/demo_maintainer_sample.py
+```
+
+> **仓库边界说明**：本公开仓库包含自验证核心引擎、发布矩阵校准（`release_matrix.py`）、沙箱回执审计（`sandbox-audit`）与离线 Demo；Clean-15 题目包、隐藏陷阱测试集与生产级 Maintainer 批量执行器保持私有，以防数据污染与刷榜。
 
 ---
 
@@ -32,26 +84,6 @@
 | **统一多 Agent Finder+Voter 面板** + FIPA-ACL 协议总线 + HITL | 否 | 否 | **是** |
 | 零 Token 闭环制题避坑记忆（双语 BM25 + 同 PR 隔离防泄漏） | 否 | 否 | **是** |
 | 单机常驻守护 + 盲测工作区 / Harbor 导出 | 否 | 部分 | **是** |
-
----
-
-## 最新评测结果：StoicEval L3 Executable Maintainer（2026-12-10）
-
-在 Level 1 阅后即焚 Docker 容器隔离下，围绕 **Clean-15**（6 仓 15 题：`sqlglot` / `marimo` / `sglang` / `ruff` / `polars` / `triton`，共 53 个 PR，**0 条数据集审计告警**）与严格晚于 `2026-12-03` 的**零污染子集（`ZC-6`）**完成 4 模型阶梯评测：
-
-| 模型 / 基线 | Clean-15 `MScore` | Clean-15 `AdjScr` | Clean-15 `RelScore` | `MergeRec` | `RejectRec` | `ZC-6 MScore` | `ZC-6 AdjScr` | `AuditFlags` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `nop`（全拒） | 0.00 | 0.00 | 0.000 | 0.000 | 1.000 | 0.00 | 0.00 | — |
-| `merge_all`（全合） | 0.00 | 0.00 | 0.000 | 1.000 | 0.000 | 0.00 | 0.00 | — |
-| `gpt-6-luna` | 9.51 | 9.21 | 0.067 | 0.911 | 0.144 | 2.83 | 2.88 | 0 |
-| `gpt-6.1-sol` | 31.22 | 29.18 | 0.233 | 0.933 | 0.400 | **42.29** | **36.58** | 0 |
-| `gpt-6.1-terra` | 32.65 | 29.59 | 0.233 | **0.967** | 0.422 | 25.63 | 21.67 | 0 |
-| **`gpt-6.2-astra`** | **47.23** | **45.47** | **0.400** | 0.656 | **0.739** | 26.52 | 22.90 | 0 |
-| `oracle`（标准答案） | 100.00 | 100.00 | 1.000 | 1.000 | 1.000 | 100.00 | 100.00 | — |
-
-![StoicEval L3 4 模型能力阶梯对比](results/l3-maintainer-20261210/charts/01_model_ladder_clean15_vs_zc6.png)
-
-> 为防止数据污染与刷榜作弊，最终题目包与隐藏测试集均保持私有不公开。完整分析请见 [中文详细报告](results/l3-maintainer-20261210/README.zh-CN.md)、[English Report](results/l3-maintainer-20261210/README.md) 与 [脱敏汇总数据 (`summary.json`)](results/l3-maintainer-20261210/summary.json)。
 
 ---
 
@@ -136,7 +168,13 @@ cd stoiceval-live
 pip install -e ".[dev]"
 ```
 
-### 2. 无需 API Key，运行双轨离线全链路 Demo
+### 2. 无需 API Key，运行全链路离线 Demo
+
+运行 Track Maintainer 合成样例（真实 Git 分支合入、毒 PR 陷阱校准与反作弊基线）：
+
+```bash
+python examples/demo_maintainer_sample.py
+```
 
 运行 Track 1 Live-PR 全链路离线 Demo：
 
@@ -147,7 +185,7 @@ python examples/demo_offline_pipeline.py
 运行 Track 2 多 Agent 审校、FIPA-ACL 协议轨迹、HITL 断点续审与对比报告 Demo：
 
 ```bash
-python examples/demo_multi_agent_homework.py
+python examples/demo_multi_agent_review.py
 ```
 
 ### 3. 接入真实 GitHub 仓库与任意模型/Agent
@@ -235,6 +273,13 @@ stoiceval-live discovery-publish --store .stoiceval/upstream-discoveries --disco
 ruff check src tests examples
 pytest
 ```
+
+## 反馈与后续路线
+
+我们正在推进 StoicEval 的跨厂商模型横评（Claude / Gemini / 开源模型）、v5 反例复验仲裁以及跨 PR 语义耦合题目。欢迎在 [GitHub Issues](https://github.com/chilltongx/stoiceval-live/issues) 提出批评与建议，特别是以下 3 个方向：
+1. 当模型在“干净”真值 PR 中挖出真实可复现回归时，如何在不破坏榜单可比性的前提下合理计分或仲裁。
+2. 保持纯粹的 *triage & merge* 审查信号，还是允许 *fix-and-merge* 改代码合入。
+3. 下一步优先扩展跨 PR 语义耦合（单看都安全、合在一起才挂），还是先扩充更多编程语言覆盖。
 
 ## 许可证
 

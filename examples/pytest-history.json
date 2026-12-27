@@ -1,0 +1,20 @@
+[
+  {
+    "dimension": "values",
+    "kind": "policy",
+    "quote": "While we implement those modifications, we try to ensure an easy transition and don't want to impose unnecessary churn on our users and community/plugin authors.",
+    "sources": [{"commit": "fc5ebf3c58c3f9652fa802388eb0f0cc1fae9819", "path": "doc/en/backwards-compatibility.rst"}]
+  },
+  {
+    "dimension": "scope",
+    "kind": "policy",
+    "quote": "Subtests are an alternative to parametrization, particularly useful when the exact parametrization values are not known at collection time.",
+    "sources": [{"commit": "fc5ebf3c58c3f9652fa802388eb0f0cc1fae9819", "path": "doc/en/how-to/subtests.rst"}]
+  },
+  {
+    "dimension": "architecture",
+    "kind": "policy",
+    "quote": "``pytest`` implements all aspects of configuration, collection, running and reporting by calling :ref:`well specified hooks <hook-reference>` of the following plugins:",
+    "sources": [{"commit": "fc5ebf3c58c3f9652fa802388eb0f0cc1fae9819", "path": "doc/en/how-to/writing_plugins.rst"}]
+  }
+]

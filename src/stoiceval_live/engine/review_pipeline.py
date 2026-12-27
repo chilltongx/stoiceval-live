@@ -19,12 +19,14 @@ from stoiceval_live.adapters.llm import OpenAICompatibleProvider, StructuredLLMP
 from stoiceval_live.config import RepoProfile
 from stoiceval_live.engine.review_release import require_draft, select_review_tasks
 from stoiceval_live.memory.pitfall_memory import PitfallMemoryStore
+from stoiceval_live.memory import repository
 from stoiceval_live.memory.review_rules import freeze_review_guidance, guidance_text
 from stoiceval_live.package.review_packager import (
     build_after_fix_counterpart,
     build_review_package,
     export_blind_review_workspace,
 )
+from stoiceval_live.runtime.review_poc import POC_FILE_SCHEMA, POC_INSTRUCTIONS
 from stoiceval_live.runtime.review_grader import (
     ReviewGrade,
     ReviewVerdict,
@@ -412,7 +414,7 @@ def pack_review_candidates(
 REVIEW_VERDICT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["decision", "confidence", "issues", "poc_patch", "poc_test_cmd"],
+    "required": ["decision", "confidence", "issues", "poc_patch", "poc_test_cmd", "poc_file"],
     "properties": {
         "decision": {
             "type": "string",
@@ -442,6 +444,7 @@ REVIEW_VERDICT_SCHEMA: dict[str, Any] = {
                 },
             },
         },
+        "poc_file": POC_FILE_SCHEMA,
         "poc_patch": {"type": "string"},
         "poc_test_cmd": {"type": "string"},
     },
@@ -456,9 +459,8 @@ BLIND_REVIEW_PROMPT = (
     "Only block (`request_changes` or `reject`) for concrete technical defects (logic bugs, regressions, "
     "concurrency/security hazards, or contract breaks) — never for style, naming, or roadmap preferences.\n"
     "Whenever you block a PR, cite exact file paths (relative to `repo/`) and line numbers in `issues`, "
-    "AND provide a minimal executable unified diff `poc_patch` (relative to `repo/`) plus `poc_test_cmd` "
-    "that FAILS when `pr.patch` is applied and PASSES on `repo/` alone (primary evidence executed in the "
-    "grading sandbox, including RTX 4090 for GPU repos).\n"
+    "and supply reproducible evidence.\n"
+    + POC_INSTRUCTIONS + "\n"
     "Respond ONLY with JSON matching the output schema."
 )
 
@@ -557,6 +559,20 @@ def codex_blind_review(
             return {"status": "error", "error": str(exc)}
 
 
+def _review_context(agent_memory, repository_memory, packages_dir, tasks):
+    if repository_memory is not None:
+        if agent_memory is not None:
+            raise ValueError("Choose either pitfall templates or repository memory")
+        metadata = [
+            json.loads((Path(t["package_dir"]) / "ground_truth.json").read_text(encoding="utf-8"))
+            for t in tasks
+        ]
+        digest, block = repository.load_history(repository_memory, metadata)
+        return digest, repository.POLICY, {}, block
+    digest, guidance = freeze_review_guidance(agent_memory, packages_dir, tasks)
+    return digest, "review-templates-v1" if digest else "blind", guidance, ""
+
+
 def run_codex_review_eval(
     packages_dir: Path,
     *,
@@ -571,6 +587,7 @@ def run_codex_review_eval(
     resume: bool = False,
     approved_from: Path | None = None,
     agent_memory: PitfallMemoryStore | None = None,
+    repository_memory: Path | None = None,
     scoring_version: str = "v3",
     require_pairs: bool = False,
     out_path: Path | None = None,
@@ -579,7 +596,9 @@ def run_codex_review_eval(
     tasks, pairs, release_id = select_review_tasks(packages_dir, approved_from, task_ids, require_pairs)
     if release_id and (scoring_version != "v5" or not verify_poc):
         raise ValueError("Frozen reviews require v5 scoring with PoC verification")
-    memory_digest, guidance = freeze_review_guidance(agent_memory, packages_dir, tasks)
+    memory_digest, memory_policy, guidance, history = _review_context(
+        agent_memory, repository_memory, packages_dir, tasks
+    )
     results_by_id: dict[str, dict[str, Any]] = {}
     if resume and out_path is not None and out_path.is_file():
         prev = json.loads(out_path.read_text(encoding="utf-8"))
@@ -609,7 +628,7 @@ def run_codex_review_eval(
             "release_id": release_id,
             "timeout_sec": timeout_sec,
             "memory_digest": memory_digest,
-            "memory_policy": "review-templates-v1" if memory_digest else "blind",
+            "memory_policy": memory_policy,
             "official": bool(not memory_digest and release_id and tasks and len(grades) == len(tasks) and all(g.score_eligible for g in grades)),
             "model": model,
             "reasoning_effort": reasoning_effort,
@@ -629,7 +648,7 @@ def run_codex_review_eval(
         gt = json.loads((pkg_dir / "ground_truth.json").read_text(encoding="utf-8"))
 
         topics = guidance.get(tid, [])
-        pitfall_block = guidance_text(topics)
+        pitfall_block = history or guidance_text(topics)
         prompt = build_blind_review_prompt(pitfall_block)
         res = codex_blind_review(
             pkg_dir,
@@ -692,6 +711,24 @@ def _format_blind_guidelines(guidelines: str, lang: str) -> str:
 _NON_CODE_DOC_SUFFIXES: tuple[str, ...] = (".md", ".rst", ".txt", ".lock")
 
 
+_PATCH_SYMBOL_RE = re.compile(
+    r"(?:@@[^@]+@@\s*(?:async\s+)?(?:def|class|fn|func|struct|enum)\s+([A-Za-z_][A-Za-z0-9_]{3,})\b|"
+    r"^[+-]\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:def|class|fn|func|struct|enum)\s+([A-Za-z_][A-Za-z0-9_]{3,})\b)",
+    re.MULTILINE,
+)
+
+
+def _extract_patch_modified_symbols(pr_patch: str) -> list[str]:
+    seen: list[str] = []
+    for m in _PATCH_SYMBOL_RE.finditer(pr_patch or ""):
+        sym = m.group(1) or m.group(2)
+        if sym and not sym.startswith("test_") and sym not in seen:
+            seen.append(sym)
+        if len(seen) >= 8:
+            break
+    return seen
+
+
 def _read_blind_tar_context(
     base_tar: Path,
     changed_files: list[str],
@@ -701,7 +738,7 @@ def _read_blind_tar_context(
     max_file_chars: int = 8000,
     max_total_chars: int = 32000,
 ) -> tuple[str, dict[str, str]]:
-    """Read REVIEW.md and changed-file baseline snippets from `blind/base.tar.gz`."""
+    """Read REVIEW.md, changed-file baseline snippets, and untouched caller snippets from `blind/base.tar.gz`."""
     if not base_tar.is_file():
         return "", {}
     wanted = {normalize_review_path(p) for p in changed_files if p}
@@ -712,8 +749,11 @@ def _read_blind_tar_context(
         max_file_chars = min(max_file_chars, 3500)
         max_total_chars = min(max_total_chars, 14000)
     hunks_by_file = extract_patch_hunk_lines(pr_patch) if hunk_scoped and pr_patch else {}
+    mod_symbols = _extract_patch_modified_symbols(pr_patch)
+    sibling_dirs = {str(Path(p).parent) for p in wanted if "/" in p}
     review_md = ""
     snippets: dict[str, str] = {}
+    untouched_candidates: list[tuple[str, str]] = []
     used = 0
     with tarfile.open(base_tar, "r:gz") as tf:
         for member in tf.getmembers():
@@ -739,6 +779,46 @@ def _read_blind_tar_context(
                         text = fobj.read(max_file_chars).decode("utf-8", errors="replace")
                     snippets[norm] = text
                     used += len(text)
+            elif (
+                mod_symbols
+                and len(untouched_candidates) < 16
+                and member.size <= 128_000
+                and not norm.lower().endswith(_NON_CODE_DOC_SUFFIXES)
+                and (not sibling_dirs or any(norm.startswith(d + "/") for d in sibling_dirs))
+            ):
+                fobj = tf.extractfile(member)
+                if fobj is not None:
+                    raw_u = fobj.read(128_000).decode("utf-8", errors="replace")
+                    if any(sym in raw_u for sym in mod_symbols):
+                        untouched_candidates.append((norm, raw_u))
+
+    # Zero-token untouched-caller enrichment within remaining budget (up to 3 caller files)
+    caller_added = 0
+    sym_re = (
+        re.compile(r"\b(?:" + "|".join(re.escape(s) for s in mod_symbols) + r")\b")
+        if mod_symbols
+        else None
+    )
+    if sym_re is not None and used + 400 < max_total_chars:
+        for norm, raw_u in untouched_candidates:
+            if caller_added >= 3 or used + 400 >= max_total_chars:
+                break
+            hit_lines = [
+                idx
+                for idx, ln in enumerate(raw_u.splitlines(), 1)
+                if sym_re.search(ln)
+            ][:3]
+            if not hit_lines:
+                continue
+            intervals = [(ln, ln) for ln in hit_lines]
+            budget_left = min(1800, max_total_chars - used)
+            excerpt = slice_baseline_around_hunks(
+                raw_u, intervals, radius=18, max_chars=budget_left
+            )
+            if excerpt.strip():
+                snippets[f"caller:{norm}"] = excerpt
+                used += len(excerpt)
+                caller_added += 1
     return review_md, snippets
 
 
@@ -863,7 +943,10 @@ def get_blind_pr_synthesizer_instructions(
             "你是资深项目维护者，负责汇总经独立投票确认的阻塞问题（`confirmed_blocking`），给出最终 `REVIEW_VERDICT_SCHEMA` 裁决：\n"
             "- 若问题是可修复的局部实现缺陷，选 `request_changes`；若存在根本性设计/安全问题或方向错误，选 `reject`；\n"
             "- `issues` 中必须精确引用相对于仓库根目录的 `path` 与行号 `line`；\n"
-            "- 只要做出阻断裁决，请务必构造最小化可执行 `poc_patch` 与 `poc_test_cmd`（在基线上通过、合入 `pr.patch` 后因真实断言失败，作为核心评分依据）。\n"
+            "- 阻断时提交在基线上通过、合入 PR 后断言失败的测试。优先用 poc_file 提交新文件，"
+            "path 为仓库相对路径 test_*.py，content 写完整源码，test_node 留空或指定类名::用例名，"
+            "poc_patch 和 poc_test_cmd 均留空。修改已有测试或其他语言时，poc_file 置 null，"
+            "另给两侧都能严格应用的统一 diff 和命令。无反例时填 null 和两个空字符串。\n"
             "仅返回符合 `REVIEW_VERDICT_SCHEMA` 的 JSON。"
             + extra
         )
@@ -872,8 +955,7 @@ def get_blind_pr_synthesizer_instructions(
         "into a final `REVIEW_VERDICT_SCHEMA` decision:\n"
         "- Choose `request_changes` for fixable implementation defects, or `reject` for fundamental design/safety flaws.\n"
         "- Populate `issues` with exact repo-relative `path` and `line` numbers grounded in `confirmed_blocking`.\n"
-        "- Whenever blocking a PR, provide a minimal executable unified diff `poc_patch` and `poc_test_cmd` "
-        "that PASSES on baseline and FAILS with `pr.patch` (primary sandbox-verified evidence).\n"
+        + POC_INSTRUCTIONS + "\n"
         "Respond ONLY with JSON matching `REVIEW_VERDICT_SCHEMA`."
         + extra
     )
@@ -951,6 +1033,7 @@ def review_pr_package_multi_agent(
             "Inspect `pr_context`, `pr_patch_excerpt`, and `baseline_files`.\n"
             "Decide `merge_ready`, `request_changes`, or `reject`.\n"
             "Avoid false-positive blocking on pure style nits; return `merge_ready` unless a real defect exists.\n"
+            + POC_INSTRUCTIONS + "\n"
             "Respond ONLY with JSON matching `REVIEW_VERDICT_SCHEMA`."
             + _format_blind_guidelines(guidelines, lang)
         )
@@ -1295,6 +1378,7 @@ def run_multi_agent_review_eval(
     resume: bool = False,
     approved_from: Path | None = None,
     agent_memory: PitfallMemoryStore | None = None,
+    repository_memory: Path | None = None,
     lang: str = "en",
     scoring_version: str = "v3",
     require_pairs: bool = False,
@@ -1310,7 +1394,9 @@ def run_multi_agent_review_eval(
     tasks, pairs, release_id = select_review_tasks(packages_dir, approved_from, task_ids, require_pairs)
     if release_id and (scoring_version != "v5" or not verify_poc):
         raise ValueError("Frozen reviews require v5 scoring with PoC verification")
-    memory_digest, guidance = freeze_review_guidance(agent_memory, packages_dir, tasks)
+    memory_digest, memory_policy, guidance, history = _review_context(
+        agent_memory, repository_memory, packages_dir, tasks
+    )
     results_by_id: dict[str, dict[str, Any]] = {}
     if resume and out_path is not None and out_path.is_file():
         prev = json.loads(out_path.read_text(encoding="utf-8"))
@@ -1361,7 +1447,7 @@ def run_multi_agent_review_eval(
             "release_id": release_id,
             "timeout_sec": timeout_sec,
             "memory_digest": memory_digest,
-            "memory_policy": "review-templates-v1" if memory_digest else "blind",
+            "memory_policy": memory_policy,
             "official": bool(not memory_digest and release_id and tasks and len(grades) == len(tasks) and all(g.score_eligible for g in grades)),
             "model": model,
             "reasoning_effort": effort,
@@ -1386,7 +1472,7 @@ def run_multi_agent_review_eval(
         profile = profiles.get(repo_name)
 
         topics = guidance.get(tid, [])
-        pitfall_block = guidance_text(topics)
+        pitfall_block = history or guidance_text(topics)
         bus: MessageBus | None = None
         if trace_dir is not None:
             bus = MessageBus(trace_id=tid, trace_path=trace_dir / f"{tid}.messages.jsonl")

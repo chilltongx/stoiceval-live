@@ -1,4 +1,4 @@
-"""Controller-owned submission and grade records. Also ships with the standalone L3 runner.
+"""Controller-owned submission and grade records. Also ships with the standalone maintainer runner.
 
 Checksums detect drift and bind reports to their inputs. They are not signatures.
 """
@@ -67,6 +67,11 @@ def execution_status(execution: dict) -> str:
     return "unconfirmed"
 
 
+# Submitted but unmeasurable releases. Each is a scored zero, never an excluded run.
+ZERO_SCORE_STATUSES = frozenset({"INVALID_PATCH", "CANDIDATE_BROKEN", "INCONSISTENT_RELEASE"})
+SCORED_STATUSES = frozenset({"PASS", "FAIL", "NO_SUBMISSION"}) | ZERO_SCORE_STATUSES
+
+
 def outcome(run: dict) -> dict:
     """Three independent axes. A graded deadline submission need not be a normal exit."""
     grade = run.get("grade") or {}
@@ -75,7 +80,7 @@ def outcome(run: dict) -> dict:
     sealed = run.get("submission") or {}
     infra = (
         state in {"not_started", "execution_error", "unconfirmed"}
-        or status not in {"PASS", "FAIL", "INVALID_PATCH", "NO_SUBMISSION"}
+        or status not in SCORED_STATUSES
         or run.get("preflight", {}).get("passed") is not True
     )
     return {
@@ -87,12 +92,28 @@ def outcome(run: dict) -> dict:
         "deadline_delivery": None if infra else bool(sealed and status == "PASS"),
         "strict_eligible": not infra
         and state == "completed"
-        and status in {"PASS", "FAIL", "NO_SUBMISSION", "INVALID_PATCH"},
+        and status in SCORED_STATUSES,
     }
 
 
 def _body(run: dict) -> dict:
     return {k: v for k, v in run.items() if k != "revision"}
+
+
+def _valid_measurement(row: dict) -> bool:
+    required, executed = row.get("required"), row.get("executed")
+    if type(required) is not int or type(executed) is not int or not 0 < required <= executed:
+        return False
+    if "counts" not in row:
+        return True  # Early v2 receipts retained totals and digests only.
+    counts = row["counts"]
+    return (
+        isinstance(counts, dict)
+        and all(type(counts.get(key)) is int and counts[key] >= 0
+                for key in ("passed", "failed", "errored", "skipped"))
+        and counts["errored"] == 0
+        and counts["passed"] + counts["failed"] == executed
+    )
 
 
 def check_record(run: dict) -> None:
@@ -113,7 +134,7 @@ def check_record(run: dict) -> None:
         ):
             raise ValueError("Missing, altered or late submission")
     grade = run["grade"]
-    if grade["status"] not in {"NOT_EVALUATED", "NO_SUBMISSION", "INVALID_PATCH", "PASS", "FAIL"}:
+    if grade["status"] not in SCORED_STATUSES | {"NOT_EVALUATED"}:
         raise ValueError("Unknown grading status")
     if grade["status"] != "NOT_EVALUATED":
         budget, execution = run["budget"], run["execution"]
@@ -124,42 +145,49 @@ def check_record(run: dict) -> None:
             or run.get("isolation") != "docker"
             or run["outcome"]["infra_error"]
             or grade.get("task_id") != run["task_id"]
+            or run.get("grade_returncode") != int(grade["status"] != "PASS")
         ):
             raise ValueError("Grading requires a pinned preflight and valid execution")
-    if grade["status"] in {"NO_SUBMISSION", "INVALID_PATCH"}:
+        check_grade(grade, bool(seal), budget, run["preflight"])
+
+
+def check_grade(grade: dict, submitted: bool, budget: dict, preflight: dict) -> None:
+    """Use the same evidence requirements for initial and corrected measurements."""
+    if (
+        preflight.get("passed") is not True or preflight.get("image") != budget.get("image")
+        or type(grade.get("resolved")) not in (float, int)
+        or type(grade.get("maintainer_score")) not in (float, int)
+        or grade.get("status") not in SCORED_STATUSES
+    ):
+        raise ValueError("Invalid preflight or grade")
+    if grade["status"] in {"NO_SUBMISSION"} | ZERO_SCORE_STATUSES:
         if (
-            bool(seal) != (grade["status"] == "INVALID_PATCH")
+            submitted != (grade["status"] in ZERO_SCORE_STATUSES)
             or grade.get("resolved") != 0
             or grade.get("maintainer_score") != 0
-            or run["grade_returncode"] != 1
-            or not run.get("preflight", {}).get("passed")
         ):
             raise ValueError("Bad non-delivery receipt")
     if grade["status"] in {"PASS", "FAIL"}:
         measurement = grade.get("test_receipt", {})
-        preflight = run.get("preflight", {})
         reference = preflight.get("oracle", {})
         if (
-            not seal
-            or not preflight.get("passed")
-            or preflight.get("image") != run["budget"]["image"]
-            or (grade.get("verifier") or {}).get("image") != run["budget"]["image"]
+            not submitted
+            or (grade.get("verifier") or {}).get("image") != budget["image"]
             or grade["verifier"].get("network") != "none"
             or grade["verifier"].get("build_target") != "ephemeral"
-            or grade["verifier"].get("seed_sha256") != run["budget"].get("seed_sha256")
+            or grade["verifier"].get("seed_sha256") != budget.get("seed_sha256")
             or grade.get("resolved") != int(grade["status"] == "PASS")
-            or not isinstance(grade.get("maintainer_score"), (float, int))
             or not 0 <= grade["maintainer_score"] <= 100
-            or grade.get("task_id") != run["task_id"]
-            or not measurement.get("required")
-            or not measurement.get("executed")
+            or not _valid_measurement(reference)
+            or not _valid_measurement(measurement)
+            or measurement["required"] != reference["required"]
+            or measurement["executed"] != reference["executed"]
             or not all(
                 re.fullmatch(r"[a-f0-9]{64}", measurement.get(key, ""))
                 for key in ("executed_sha256", "required_sha256", "outcomes_sha256")
             )
             or measurement.get("required_sha256") != reference.get("required_sha256")
             or measurement.get("executed_sha256") != reference.get("executed_sha256")
-            or run["grade_returncode"] != int(grade["status"] != "PASS")
         ):
             raise ValueError("Grade is not bound to a preflight and sealed submission")
 

@@ -1,11 +1,63 @@
 # StoicEval Live (`stoiceval-live`)
 
-**A self-verifying, multi-track GitHub PR & Maintainer Code Review benchmark engine with adversarial multi-agent quality gates.**
+**Benchmarking AI coding agents as autonomous repository maintainers—powered by a self-verifying, zero-dependency GitHub PR & Code Review benchmark engine.**
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+**A PR passes its own tests. What could it break for existing users?** StoicEval puts agents in the repository maintainer’s seat. They verify features, protect existing behavior and decide what to ship. A paired repair experiment also checks whether agents challenge incorrect reports and leave working code alone.
+
+[Maintainer task design and repair experiment](MAINTAINER.md#repair) · [Offline sample](examples/demo_maintainer_sample.py)
+
+**StoicEval Live** is a pure-Python stdlib (zero mandatory runtime dependencies) benchmark engine with adversarial quality gates, Level 1 ephemeral Docker isolation, and per-PR exclusive test calibration (`nop = 0`, `merge_all = 0`, `oracle = 100`).
+
+---
+
+## StoicEval Maintainer — Early Pilot Results (2026-12-10)
+
+> [!NOTE]
+> **Early Single-Provider Pilot (`n = 15`, 6 repos, 53 PRs)**: This frozen snapshot evaluates 4 models from a single model family under Level 1 ephemeral Docker isolation. Cross-provider benchmarks (Claude, Gemini, open-weights) and v5 counterexample adjudication are in progress—critique and methodology feedback via [GitHub Issues](https://github.com/chilltongx/stoiceval-live/issues) are very welcome.
+
+| Model / Baseline | Clean-15 `MScore` | Clean-15 `AdjScr` | Clean-15 `RelScore` | `MergeRec` | `RejectRec` | `ZC-6 MScore` | `ZC-6 AdjScr` | `AuditFlags` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nop` (reject all) | 0.00 | 0.00 | 0.000 | 0.000 | 1.000 | 0.00 | 0.00 | — |
+| `merge_all` (merge all) | 0.00 | 0.00 | 0.000 | 1.000 | 0.000 | 0.00 | 0.00 | — |
+| `gpt-6-luna` | 9.51 | 9.21 | 0.067 | 0.911 | 0.144 | 2.83 | 2.88 | 0 |
+| `gpt-6.1-sol` | 31.22 | 29.18 | 0.233 | 0.933 | 0.400 | **42.29** | **36.58** | 0 |
+| `gpt-6.1-terra` | 32.65 | 29.59 | 0.233 | **0.967** | 0.422 | 25.63 | 21.67 | 0 |
+| **`gpt-6.2-astra`** | **47.23** | **45.47** | **0.400** | 0.656 | **0.739** | 26.52 | 22.90 | 0 |
+| `oracle` (ground truth) | 100.00 | 100.00 | 1.000 | 1.000 | 1.000 | 100.00 | 100.00 | — |
+
+![StoicEval 4-Model Capability Ladder](results/l3-maintainer-20261210/charts/01_model_ladder_clean15_vs_zc6.png)
+
+**Key Takeaways:**
+- **Clear 4-Tier Capability Ladder**: `AdjScr` scales from `gpt-6-luna` (**9.21**) → `gpt-6.1-sol` (**29.18**) → `gpt-6.1-terra` (**29.59**) → `gpt-6.2-astra` (**45.47**), with strict `RelScore` rising from **0.067** to **0.400** (`ZC-6` strictly post-`2026-12-03`).
+- **Merge vs. Poison-Defense Asymmetry**: Mid-tier models merge **91–97%** of safe PRs but let **58–86%** of poisoned PRs slip into `main` (`POISON_LEAKED` on 9–10/15 tasks). `gpt-6.2-astra` reaches **73.9%** poison rejection, but turns conservative (**65.6%** merge recall, 3 `NO_DELIVERY` runs).
+- **Models Uncovered Real Upstream Regressions**: Post-pilot audits of `gpt-6.2-astra`'s conservative rejections revealed genuine, reproducible regressions in a subset of upstream merged Type-A PRs—motivating our v5 counterexample replay & adjudication protocol (`maintainer-replay`).
+
+> Full sanitized analysis: [English Report](results/l3-maintainer-20261210/README.md) | [中文报告](results/l3-maintainer-20261210/README.zh-CN.md) | [Summary JSON](results/l3-maintainer-20261210/summary.json)
+
+### What Does a Maintainer Task Look Like?
+
+Inside an ephemeral `--internal` Docker container, the agent receives an anonymized `release` branch and candidate PR branches (`pr/01..pr/NN`):
+
+```text
+/workspace/                     # Sanitized repo checkout (no hidden tests or .git history leaks)
+├── branch: main                # Clean base commit
+├── branch: release             # Agent merges safe PRs here via `git merge --no-ff`
+├── branches: pr/01 .. pr/04    # Anonymized mix of Type-A (clean) & Type-B (poison) PRs
+└── decisions.json              # Final merge/reject verdicts + suspected_files + root_cause
+```
+
+Run the self-contained, zero-API-key synthetic maintainer sample right now to see `calibrate_release` verify exclusive per-PR gates (`nop = 0.00`, `merge_all = 0.00`, `oracle = 100.00`):
+
+```bash
+python examples/demo_maintainer_sample.py
+```
+
+> **Repository Scope**: This public repository contains the core self-verifying engine, release-matrix calibration (`release_matrix.py`), sandbox receipt auditing (`sandbox-audit`), and offline demos. Clean-15 task packages, hidden trap suites, and production maintainer runner fixtures remain private to prevent data contamination.
 
 ---
 
@@ -32,26 +84,6 @@ Continuously harvesting newly merged GitHub PRs solves **data contamination**, b
 | **Unified Multi-Agent Finder+Voter Panel** + FIPA-ACL Protocol + HITL | No | No | **Yes** |
 | Zero-token closed-loop pitfall memory (Bilingual BM25 + same-PR guard) | No | No | **Yes** |
 | Single-machine continuous daemon + Blind / Harbor export | No | Partial | **Yes** |
-
----
-
-## Latest Results: StoicEval L3 Executable Maintainer (2026-12-10)
-
-4-model capability ladder evaluated under Level 1 ephemeral Docker isolation across **Clean-15** (15 tasks, 6 repositories: `sqlglot`, `marimo`, `sglang`, `ruff`, `polars`, `triton`; 53 PRs; **0 dataset audit flags**) and the strictly post-`2026-12-03` **Zero-Contamination (`ZC-6`)** subset:
-
-| Model / Baseline | Clean-15 `MScore` | Clean-15 `AdjScr` | Clean-15 `RelScore` | `MergeRec` | `RejectRec` | `ZC-6 MScore` | `ZC-6 AdjScr` | `AuditFlags` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `nop` (reject all) | 0.00 | 0.00 | 0.000 | 0.000 | 1.000 | 0.00 | 0.00 | — |
-| `merge_all` (merge all) | 0.00 | 0.00 | 0.000 | 1.000 | 0.000 | 0.00 | 0.00 | — |
-| `gpt-6-luna` | 9.51 | 9.21 | 0.067 | 0.911 | 0.144 | 2.83 | 2.88 | 0 |
-| `gpt-6.1-sol` | 31.22 | 29.18 | 0.233 | 0.933 | 0.400 | **42.29** | **36.58** | 0 |
-| `gpt-6.1-terra` | 32.65 | 29.59 | 0.233 | **0.967** | 0.422 | 25.63 | 21.67 | 0 |
-| **`gpt-6.2-astra`** | **47.23** | **45.47** | **0.400** | 0.656 | **0.739** | 26.52 | 22.90 | 0 |
-| `oracle` (ground truth) | 100.00 | 100.00 | 1.000 | 1.000 | 1.000 | 100.00 | 100.00 | — |
-
-![StoicEval L3 4-Model Capability Ladder](results/l3-maintainer-20261210/charts/01_model_ladder_clean15_vs_zc6.png)
-
-> To prevent data contamination and benchmark gaming, the final task packages and hidden test suites remain private. See the full [English Report](results/l3-maintainer-20261210/README.md), [中文报告](results/l3-maintainer-20261210/README.zh-CN.md), and [Sanitized Summary JSON](results/l3-maintainer-20261210/summary.json).
 
 ---
 
@@ -127,7 +159,7 @@ flowchart TB
 
 ### 1. Install
 
-[Sandbox v2](SANDBOX.md) covers offline checks, deadline submissions, grade revisions, and memory isolation. Use `stoiceval-live sandbox-audit` to reconcile saved runs without invoking a model.
+[Sandbox v2 (Chinese)](SANDBOX.md) covers offline checks, deadline submissions, grade revisions, and memory isolation. Use `stoiceval-live sandbox-audit` to reconcile saved runs without invoking a model.
 
 Requires **Python 3.11+**. The core package has **zero mandatory third-party dependencies** (pure Python stdlib).
 
@@ -139,6 +171,12 @@ pip install -e ".[dev]"
 
 ### 2. Run the Offline End-to-End Demos (No API Key Needed)
 
+Run the Track Maintainer sample (synthetic Git branches, poison-PR trap calibration, and anti-gaming baselines):
+
+```bash
+python examples/demo_maintainer_sample.py
+```
+
 Run the full Track 1 Live-PR pipeline (packaging, pre-calibration, authoring + mutant synthesis, Red-Team, Blind Spec-Probe revision, freeze, paired blind trials, and anonymized arbitration):
 
 ```bash
@@ -148,7 +186,7 @@ python examples/demo_offline_pipeline.py
 Run the Track 2 Multi-Agent PR Review, FIPA-ACL protocol trace, HITL checkpoint pause/resume, and Single-vs-Multi comparison demo:
 
 ```bash
-python examples/demo_multi_agent_homework.py
+python examples/demo_multi_agent_review.py
 ```
 
 ### 3. Configure Live LLM & GitHub Access
@@ -203,9 +241,9 @@ stoiceval-live export-harbor .stoiceval/out/tasks/click-3021/<fingerprint>/relea
 
 ### 5. Track 2 (Maintainer PR Review) Commands
 
-Official runs require the [v5 release gates](MAINTAINER.md). Set `LIVE_SINCE` to a timezone-aware cutoff and prepare trusted curator witnesses. Re-run supervision after any revision.
+Official runs require the [v5 release gates (Chinese)](MAINTAINER.md). Set `LIVE_SINCE` to a timezone-aware cutoff and prepare trusted curator witnesses. Re-run supervision after any revision.
 
-For unexpected regressions, follow the [counterexample review procedure](MAINTAINER.md#6-标准答案之外的回归). Keep the original delivery score for diagnosis. If the reference release fails a confirmed public invariant, withhold that task across all models and record the validated finding separately.
+For unexpected regressions, follow the [counterexample review procedure (Chinese)](MAINTAINER.md#6-标准答案之外的回归). Keep the original delivery score for diagnosis. If the reference release fails a confirmed public invariant, withhold that task across all models and record the validated finding separately.
 
 ```bash
 # Mine, blind-pack, smoke-test, supervise, and probe
@@ -245,6 +283,13 @@ stoiceval-live review-resume --checkpoint .stoiceval/hitl-checkpoints/<task>.jso
 ruff check src tests examples
 pytest
 ```
+
+## Feedback & Roadmap
+
+We are actively expanding StoicEval toward cross-provider evaluations (Claude, Gemini, open-weights), v5 counterexample adjudication, and multi-PR semantic interaction tasks. If you build coding agents or benchmarks, we'd love your critique in [GitHub Issues](https://github.com/chilltongx/stoiceval-live/issues)—especially on:
+1. Crediting agents that uncover genuine, reproducible bugs in ground-truth "clean" PRs without breaking leaderboard comparability.
+2. Pure *triage & merge* vs. *fix-and-merge* evaluation scope.
+3. Cross-PR semantic interactions vs. broader multi-language coverage.
 
 ## License
 

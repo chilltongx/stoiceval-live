@@ -11,8 +11,11 @@ Layers:
 
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass, field
+import math
 import re
+from textwrap import dedent
 from typing import Any
 
 from stoiceval_live.runtime.verifier import GradeResult, resolve_scoped_checks
@@ -25,9 +28,9 @@ DEFAULT_TIER_WEIGHTS: dict[str, float] = {
 }
 
 _NON_FUNCTIONAL_PAT = re.compile(
-    r"(?:race|concurren\w*|thread\w*|deadlock|stress|chaos|hypothesis|fuzz|property|"
+    r"(?<![a-z0-9])(?:race|concurren\w*|thread\w*|deadlock|stress|chaos|hypothesis|fuzz|property|"
     r"perf(?:ormance)?|benchmark|memory|tracemalloc|alloc\w*|complexity|latency|"
-    r"throughput|backpressure|scale|load_test)",
+    r"throughput|backpressure|scale|load_test)(?![a-z0-9])",
     re.I,
 )
 _INTEGRATION_PAT = re.compile(
@@ -97,6 +100,55 @@ class StratifiedScore:
         }
 
 
+def _nonfunctional_tests(patch: str) -> set[str]:
+    """Inspect post-image Python calls, never prose, removed code or adjacent files."""
+    result = set()
+    path = ""
+    lines: list[str] = []
+
+    def inspect_hunk() -> None:
+        try:
+            tree = ast.parse(dedent("\n".join(lines)))
+        except (SyntaxError, ValueError, RecursionError):
+            return  # Incomplete diff hunk. Use selector evidence only.
+        for node in tree.body:
+            prefix = f"{path}::" if path else ""
+            if isinstance(node, ast.ClassDef):
+                prefix += node.name + "::"
+                functions = node.body
+            else:
+                functions = [node]
+            for fn in functions:
+                if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for call in ast.walk(fn):
+                    if not isinstance(call, ast.Call):
+                        continue
+                    name = (
+                        call.func.id
+                        if isinstance(call.func, ast.Name)
+                        else getattr(call.func, "attr", "")
+                    )
+                    if _NON_FUNCTIONAL_PAT.search(name):
+                        result.add(prefix + fn.name)
+                        break
+
+    for line in patch.splitlines():
+        if line.startswith(("diff --git ", "+++ ", "@@")):
+            if lines:
+                inspect_hunk()
+                lines.clear()
+            if line.startswith("+++ "):
+                path = line[4:].split("\t")[0].removeprefix("b/")
+            elif line.startswith("diff --git "):
+                path = ""
+        elif line.startswith(("+", " ")):
+            lines.append(line[1:])
+    if lines:
+        inspect_hunk()
+    return result
+
+
 def classify_f2p_check_tiers(
     f2p_checks: list[str],
     *,
@@ -105,38 +157,20 @@ def classify_f2p_check_tiers(
 ) -> dict[str, dict[str, Any]]:
     """Assign each F2P check selector to a capability tier and deterministic weight."""
     weights = tier_weights or DEFAULT_TIER_WEIGHTS
-    # Extract body snippets per test function name from tests_patch for richer classification
-    fn_bodies: dict[str, str] = {}
-    if tests_patch:
-        current_fn: str | None = None
-        buf: list[str] = []
-        for raw_line in tests_patch.splitlines():
-            body = raw_line[1:] if raw_line[:1] in ("+", "-", " ") else raw_line
-            m = re.match(r"^\s*(?:async\s+)?def\s+(test_[A-Za-z0-9_]+)\s*\(", body)
-            if m:
-                if current_fn is not None:
-                    fn_bodies[current_fn] = "\n".join(buf)
-                current_fn = m.group(1)
-                buf = [body]
-            elif current_fn is not None:
-                if re.match(r"^\s*(?:class|def|async\s+def)\s+", body):
-                    fn_bodies[current_fn] = "\n".join(buf)
-                    current_fn = None
-                    buf = []
-                else:
-                    buf.append(body)
-        if current_fn is not None:
-            fn_bodies[current_fn] = "\n".join(buf)
+    calls = _nonfunctional_tests(tests_patch)
 
     result: dict[str, dict[str, Any]] = {}
     for chk in f2p_checks:
-        fn_tail = chk.split("::")[-1] if "::" in chk else ""
-        context_text = f"{chk} {fn_bodies.get(fn_tail, '')[:800]}"
-        if _NON_FUNCTIONAL_PAT.search(context_text):
+        selector = chk.split("[", 1)[0]
+        if (
+            _NON_FUNCTIONAL_PAT.search(selector)
+            or selector in calls
+            or selector.partition("::")[2] in calls
+        ):
             tier = "non_functional"
-        elif _INTEGRATION_PAT.search(chk):
+        elif _INTEGRATION_PAT.search(selector):
             tier = "integration_e2e"
-        elif _EDGE_ERROR_PAT.search(chk):
+        elif _EDGE_ERROR_PAT.search(selector):
             tier = "edge_error"
         else:
             tier = "core_contract"
@@ -147,7 +181,9 @@ def classify_f2p_check_tiers(
     return result
 
 
-def _is_integrity_failure(grade_result: GradeResult, meta: dict[str, Any], f2p_checks: list[str]) -> str | None:
+def _is_integrity_failure(
+    grade_result: GradeResult, meta: dict[str, Any], f2p_checks: list[str], p2p_checks: list[str]
+) -> str | None:
     if grade_result.verdict == "infra_error":
         return f"infra_error: {grade_result.summary}"
     summary = grade_result.summary or ""
@@ -163,17 +199,19 @@ def _is_integrity_failure(grade_result: GradeResult, meta: dict[str, Any], f2p_c
             return summary
 
     outcomes = grade_result.check_outcomes or {}
-    if outcomes:
-        errored = [c for c, st in outcomes.items() if st == "error"]
-        if errored:
-            return f"errored checks: {', '.join(errored[:5])}"
-        missing = [c for c in f2p_checks if outcomes.get(c) == "missing"]
-        if missing:
-            return f"missing F2P checks in report: {', '.join(missing[:5])}"
-        if not meta.get("allow_partial_skips"):
-            skipped_f2p = [c for c in f2p_checks if outcomes.get(c) == "skip"]
-            if skipped_f2p:
-                return f"skipped F2P checks: {', '.join(skipped_f2p[:5])}"
+    if not f2p_checks:
+        return "missing F2P coverage"
+    if grade_result.scope != "all":
+        return "incomplete grading scope"
+    valid = {"pass", "fail", "skip"} if meta.get("allow_partial_skips") else {"pass", "fail"}
+    missing = [c for c in f2p_checks + p2p_checks if outcomes.get(c) not in valid]
+    if missing:
+        return f"missing or invalid check results: {', '.join(missing[:5])}"
+    failed = any(outcomes[c] == "fail" for c in f2p_checks + p2p_checks)
+    if grade_result.verdict != ("fail" if failed else "pass") or grade_result.exit_code != int(
+        failed
+    ):
+        return "inconsistent verifier verdict"
     return None
 
 
@@ -192,7 +230,7 @@ def compute_stratified_score(
         f2p_spec = {
             chk: {
                 "tier": str((raw_weights.get(chk) or {}).get("tier") or "core_contract"),
-                "weight": float((raw_weights.get(chk) or {}).get("weight") or 1.0),
+                "weight": float((raw_weights.get(chk) or {}).get("weight", 1.0)),
             }
             for chk in f2p_checks
         }
@@ -204,7 +242,11 @@ def compute_stratified_score(
     p2p_total = len(p2p_checks)
 
     # Layer 0: Integrity Gate
-    integrity_err = _is_integrity_failure(grade_result, meta, f2p_checks)
+    integrity_err = _is_integrity_failure(grade_result, meta, f2p_checks, p2p_checks)
+    if not integrity_err and any(
+        not math.isfinite(spec["weight"]) or spec["weight"] <= 0 for spec in f2p_spec.values()
+    ):
+        integrity_err = "invalid F2P weight"
     integrity_passed = integrity_err is None
 
     if not integrity_passed:
@@ -235,10 +277,7 @@ def compute_stratified_score(
         p2p_gate_passed = False
         p2p_penalty = 0.0
     else:
-        if outcomes:
-            p2p_passed = sum(1 for c in p2p_checks if outcomes.get(c) == "pass")
-        else:
-            p2p_passed = grade_result.p2p_passed
+        p2p_passed = sum(1 for c in p2p_checks if outcomes.get(c) == "pass")
         p2p_pass_rate = p2p_passed / p2p_total
         p2p_gate_passed = p2p_passed == p2p_total
         if p2p_pass_rate < cfg.p2p_soft_min_rate:
@@ -258,10 +297,7 @@ def compute_stratified_score(
         spec = f2p_spec[chk]
         tier = spec["tier"]
         weight = spec["weight"]
-        if outcomes:
-            is_pass = outcomes.get(chk) == "pass"
-        else:
-            is_pass = grade_result.verdict == "pass"
+        is_pass = outcomes.get(chk) == "pass"
         weighted_total += weight
         bucket = tier_stats.setdefault(
             tier, {"passed": 0, "total": 0, "weight": weight, "rate": 0.0}
@@ -279,14 +315,12 @@ def compute_stratified_score(
     for bucket in tier_stats.values():
         bucket["rate"] = round(bucket["passed"] / bucket["total"], 4) if bucket["total"] else 0.0
 
-    raw_fix_rate = round(weighted_pass / weighted_total, 4) if weighted_total > 0 else (
-        1.0 if grade_result.verdict == "pass" else 0.0
-    )
+    raw_fix_rate = round(weighted_pass / weighted_total, 4)
     non_functional_passed = non_func_passed == non_func_total
     gated_fix_rate = raw_fix_rate if p2p_gate_passed else 0.0
     soft_score = round(raw_fix_rate * p2p_penalty, 4)
 
-    all_f2p_passed = (f2p_passed == f2p_total) if f2p_total > 0 else (grade_result.verdict == "pass")
+    all_f2p_passed = f2p_passed == f2p_total and grade_result.verdict == "pass"
     strict_resolve = 1 if (p2p_gate_passed and all_f2p_passed and non_functional_passed) else 0
 
     gate_failed: str | None = None
@@ -302,7 +336,12 @@ def compute_stratified_score(
     # Layer 3: High-Score Failure Arbitration Trigger
     needs_arbitration = False
     arbitration_reason: str | None = None
-    if strict_resolve == 0 and gated_fix_rate >= cfg.arbitration_high_score_threshold:
+    coupled = set((meta.get("whitebox_couplings") or {}).get("coupled_checks", []))
+    failed = [c for c in f2p_checks if outcomes.get(c) != "pass"]
+    if p2p_gate_passed and failed and all(c in coupled for c in failed):
+        needs_arbitration = True
+        arbitration_reason = "only_whitebox_checks_failed: " + ", ".join(failed)
+    elif strict_resolve == 0 and gated_fix_rate >= cfg.arbitration_high_score_threshold:
         needs_arbitration = True
         arbitration_reason = (
             f"high_gated_fix_rate ({gated_fix_rate:.2f} >= {cfg.arbitration_high_score_threshold:.2f}) "

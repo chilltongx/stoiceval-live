@@ -125,7 +125,7 @@ def _is_blind_recipient(recipient: str) -> bool:
     return any(low.startswith(prefix) for prefix in BLIND_AGENT_PREFIXES)
 
 
-def validate_message(msg: AgentMessage) -> None:
+def validate_message(msg: AgentMessage, *, enforce_blind_isolation: bool = True) -> None:
     """Validate AgentMessage schema, envelope checksum, and blind-agent isolation."""
     if not msg.msg_id.strip():
         raise ProtocolViolationError("AgentMessage requires non-empty msg_id")
@@ -150,7 +150,7 @@ def validate_message(msg: AgentMessage) -> None:
             f"AgentMessage envelope_sha256 mismatch for {msg.msg_id}"
         )
 
-    if _is_blind_recipient(msg.recipient):
+    if enforce_blind_isolation and _is_blind_recipient(msg.recipient):
         leaked_path = _find_forbidden_keys(msg.payload, forbidden=FORBIDDEN_BLIND_KEYS)
         if leaked_path is not None:
             raise ProtocolViolationError(
@@ -161,9 +161,16 @@ def validate_message(msg: AgentMessage) -> None:
 class MessageBus:
     """Thread-safe inter-agent message bus with protocol validation and JSONL audit log."""
 
-    def __init__(self, *, trace_id: str, trace_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        trace_id: str,
+        trace_path: Path | None = None,
+        enforce_blind_isolation: bool = True,
+    ) -> None:
         self.trace_id = trace_id
         self.trace_path = Path(trace_path) if trace_path is not None else None
+        self.enforce_blind_isolation = enforce_blind_isolation
         self._lock = threading.Lock()
         self._counter = 0
         self._messages: list[AgentMessage] = []
@@ -214,7 +221,7 @@ class MessageBus:
                 **base_dict,
                 envelope_sha256=digest,
             )
-            validate_message(msg)
+            validate_message(msg, enforce_blind_isolation=self.enforce_blind_isolation)
             self._counter = next_num
             self._messages.append(msg)
             if self.trace_path is not None:

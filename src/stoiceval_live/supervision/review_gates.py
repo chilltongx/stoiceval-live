@@ -36,6 +36,7 @@ from stoiceval_live.supervision.multi_agent import (
     structured_turn_with_retry,
     sum_usage,
 )
+from stoiceval_live.supervision.protocol import MessageBus, summarize_trace
 from stoiceval_live.utils import atomic_write_json, sha256_file, sha256_json
 
 _LEAK_MENTION_RE = re.compile(r"(?<![\w/])@(?!contributor\b)[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
@@ -539,6 +540,7 @@ def supervise_review_package(
     memory_lock: threading.Lock | None = None,
     destination: Path | None = None,
     apply_revisions: bool = False,
+    reverify_revisions: bool = False,
     timeout_sec: int = 180,
     multi_agent: bool = False,
     review_depth: str = "auto",
@@ -807,6 +809,10 @@ def supervise_review_package(
     else:
         lenses = build_review_curation_lenses(lang, review_guidelines=guidelines)
         voter_inst = get_review_curation_voter_instructions(lang, review_guidelines=guidelines)
+        curation_bus = MessageBus(
+            trace_id=str(gt.get("task_id") or package_dir.name),
+            enforce_blind_isolation=False,
+        )
         panel = run_multi_agent_review_panel(
             payload=payload,
             lenses=lenses,
@@ -822,8 +828,13 @@ def supervise_review_package(
             max_workers=max_panel_workers,
             max_nits=eff_max_nits,
             timeout_sec=timeout_sec,
+            message_bus=curation_bus,
+            enable_tiebreaker=True,
         )
-        multi_agent_trace = panel.to_dict()
+        multi_agent_trace = {
+            **panel.to_dict(),
+            "protocol": summarize_trace(curation_bus.messages),
+        }
         if not panel.confirmed_blocking:
             decision = {
                 "decision": "accept",
@@ -868,6 +879,7 @@ def supervise_review_package(
     _validate_curation_decision(decision)
 
     skeptic = None
+    skeptic_uncertain = False
     if skeptic_model and decision["decision"] == "accept":
         challenge = _structured_turn_with_retry(
             llm, model=skeptic_model, effort=label_effort, timeout_sec=timeout_sec,
@@ -890,6 +902,7 @@ def supervise_review_package(
         turn_usage = sum_usage([turn_usage, challenge.usage])
         expected = "allow" if gt["label"] == "merge_ready" else "block"
         if skeptic.get("decision") != expected:
+            skeptic_uncertain = skeptic.get("decision") == "uncertain"
             decision.update(decision="reject", findings=[f"Needs adjudication: {skeptic.get('reason')}"])
 
     applied_revision = False
@@ -903,7 +916,7 @@ def supervise_review_package(
         applied_revision = True
 
     distilled_fact: dict[str, Any] | None = None
-    if memory is not None and decision["decision"] in {"revise", "reject"}:
+    if memory is not None and decision["decision"] in {"revise", "reject"} and not skeptic_uncertain:
         lock = memory_lock or _DEFAULT_MEMORY_LOCK
         with lock:
             distilled_fact = memory.record_lesson(
@@ -915,6 +928,37 @@ def supervise_review_package(
                 improvements=list(decision.get("improvements") or []),
                 kind="review_curation_feedback",
             )
+
+    if applied_revision and reverify_revisions:
+        recheck = supervise_review_package(
+            package_dir,
+            llm=llm,
+            model=model,
+            effort=effort,
+            lang=lang,
+            memory=memory,
+            memory_lock=memory_lock,
+            destination=destination,
+            apply_revisions=False,
+            reverify_revisions=False,
+            timeout_sec=timeout_sec,
+            multi_agent=multi_agent,
+            review_depth=review_depth,
+            repo_profile=repo_profile,
+            finder_models=finder_models,
+            voter_models=voter_models,
+            voter_count=voter_count,
+            voter_quorum=voter_quorum,
+            max_panel_workers=max_panel_workers,
+            max_nits=max_nits,
+            label_adjudication=label_adjudication,
+            label_effort=label_effort,
+            skeptic_model=skeptic_model,
+        )
+        recheck["applied_revision"] = True
+        recheck["reverified_after_revision"] = True
+        atomic_write_json(dest, recheck)
+        return recheck
 
     record: dict[str, Any] = {
         **decision,
@@ -958,6 +1002,7 @@ def supervise_review_batch(
     workers: int = 3,
     task_ids: list[str] | None = None,
     apply_revisions: bool = False,
+    reverify_revisions: bool = False,
     out_path: Path | None = None,
     timeout_sec: int = 180,
     multi_agent: bool = False,
@@ -1000,6 +1045,7 @@ def supervise_review_batch(
                 memory=memory,
                 memory_lock=mem_lock,
                 apply_revisions=apply_revisions,
+                reverify_revisions=reverify_revisions,
                 timeout_sec=timeout_sec,
                 multi_agent=multi_agent,
                 review_depth=review_depth,

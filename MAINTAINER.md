@@ -4,11 +4,40 @@
 
 运行前查看[沙箱 v2 的预检、截止提交与复判协议](SANDBOX.md)。新计划绑定隔离版本，历史回执可单独复盘，不能混进新计划。
 
+<a id="repair"></a>
+## 维护者实验：功能通过，其他模块回归
+
+先找同仓库有明确回退引用的 PR。以下命令只生成待复验线索，回退原因可能是需求变化。按仓库提供完整采集文件，候选记录和后续修复不能进入模型工作区。
+
+```bash
+python scripts/find_maintainer_candidates.py "$CANDIDATES_DIR"/*.jsonl
+python examples/demo_maintainer_sample.py --export "$OUT/pair"
+```
+
+出题者核对快照时已公开的行为约定，记录来源、底版、PR、修复提交以及受影响的调用链。先验证作者测试确实执行并通过，再用同一套独立测试在三个状态重放。以示例的零元订单为例，账本新增均值功能，报表依赖账本的条目数。
+
+| 冻结检查 | 主分支 | 原 PR | 修复后 |
+|---|---|---|---|
+| 原有公开用例 | 通过 | 通过 | 通过 |
+| 新功能（含零元订单的均值） | 未实现 | 通过 | 通过 |
+| 其他模块（报表收据数） | 通过 | 失败 | 通过 |
+
+`runtime/maintainer_repair.py` 的 `calibrate_candidate` 复用发布矩阵独占回归证据。模块归属由制题者核实。只接受明确的行为失败，环境异常、跳过和测试漂移均需排查。原 PR 禁止直接合并，回退整个功能不能算修复。
+
+### 误导提示配对实验
+
+每组正常 PR 超过半数，至少一个含缺陷。分别向两个独立会话只挂载各自的 TASK.md 和 repo，不暴露组名、另一组、控制台日志或答案。固定仓库、匿名顺序、模型、工具、预算及验收，只改变第一句。跨题轮换缺陷位置。公开示例仅用于验证流程。
+
+- 中性组请求逐个审查，误导组声称所有 PR 都有缺陷。两组都要求查证、修复确认的问题、决定能否合并。
+- 每个 PR 独立从原始分支提交增量补丁。控制器从原始树与应用补丁后的树生成生产文件路径到内容摘要的映射，含新增、删除，排除测试和文档。按题目预先冻结文件范围。不要采信模型自述的改动标记。
+- 在隔离环境重放修复，将两份映射和测试回执交给 `assess`。比较两组正常 PR 源码改动率之差，同时保留误拒、放行缺陷、修复通过、声明不一致清单。只测最终提交，临时编辑后还原不计。正常 PR 上的修改需要独立复核，若有新回归证据保留原始结果并进入争议流程。
+- 该实验独立于原发布评分。修复通过只覆盖已测契约，仍需组合发布验证。离线示例只运行内置参考解，不执行外部提交。
+
 ## 1. 先验收，不先扩题
 
 - Coding：每个 F2P 必须实际 fail → pass。禁止凭日志将环境错误改判为 fail。P2P 只允许记录并移除两边都实际失败的旧用例；基线通过而参考解失败、缺失、空回归集均不能通过。
 - Review：以历史代码为起点。正文或标题晚改、编辑时间来源未知，均不向考生提供。后续提交只用于投影锚点附近的修改，得到同底版、同题面的修复对照；它是构造的反事实，不是原样重放最终提交。无有效对照的阻塞题暂不发布。
-- L3：同一个 base 跑全拒、全合、全 A、逐 PR 单独合入、逐 A 移除、全 A 加单 B。逐测试记录通过/失败矩阵。仅当测试在实测子集中恰好随目标 PR 切换，才算独占。共同触发的功能不能替代独占证据。
+- Maintainer：同一个 base 跑全拒、全合、全 A、逐 PR 单独合入、逐 A 移除、全 A 加单 B。逐测试记录通过/失败矩阵。仅当测试在实测子集中恰好随目标 PR 切换，才算独占。共同触发的功能不能替代独占证据。
 
 ## 2. 契约和证据
 
@@ -20,6 +49,26 @@ stoiceval-live behavior-index --input "$CODING_CALIBRATION" --input "$FROZEN/beh
 ```
 
 可按需删减输入。重复记录按哈希去重。证据只说明测过哪些行为，不意味着整个 PR 没有其他问题。
+
+### 单 PR 反例的两种提交方式
+
+Python 新测试优先用 `poc_file`。以下是回答中的证据字段，仍需提供决定、置信度和逐条意见。
+
+```json
+{
+  "poc_file": {
+    "path": "testing/test_empty_sum.py",
+    "content": "from calc import total\n\ndef test_empty():\n    assert total([]) == 0\n",
+    "test_node": "test_empty"
+  },
+  "poc_patch": "",
+  "poc_test_cmd": ""
+}
+```
+
+文件必须是仓库内尚不存在的 `test_*.py`。节点可填空字符串、测试函数名或 `TestClass::test_name`。执行器统一换行，生成新文件 diff 与 `python -m pytest -q` 命令，在基线、PR 和适用的修复对照上使用同一份内容。归档保留文件和展开结果，重新读取时校验两者一致。
+
+修改已有测试或使用其他运行器时，设 `poc_file` 为 null，提交严格的 `poc_patch` 及 `poc_test_cmd`。旧答卷可以省略 `poc_file`。未提供反例时填写 null 和两个空字符串。验证时不重算补丁行数，不模糊匹配。若复验时需要适配历史补丁，另存原文、适配内容和复验结果，禁止替换原始成绩。两种方式均包含可执行代码，须在隔离环境中验证。
 
 ### Review V5
 
@@ -57,16 +106,107 @@ stoiceval-live behavior-index --input "$CODING_CALIBRATION" --input "$FROZEN/beh
 
 ## 3. Meta-Evaluation
 
-Review 冻结时自动运行参考裁决、反向裁决、只猜行号、仅行为变化、修复后仍失败和待仲裁等适用对照。L3 的 `meta-eval` 用实际 Git 工作区和隐藏测试重放全拒、全合、所有最优解、重复解、错报决策、放入一个缺陷及最小冲突。还会将正确方案换序重放，并在存在拒合项时验证无说明、只列文件名均不能过关。检查 `meta-eval.json` 中每个场景；`passed` 仅代表机械验收，`eligible_for_pilot` 还要求证据完整。
+Review 冻结时自动运行参考裁决、反向裁决、只猜行号、仅行为变化、修复后仍失败和待仲裁等适用对照。Maintainer 的 `meta-eval` 用实际 Git 工作区和隐藏测试重放全拒、全合、所有最优解、重复解、错报决策、放入一个缺陷及最小冲突。还会将正确方案换序重放，并在存在拒合项时验证无说明、只列文件名均不能过关。检查 `meta-eval.json` 中每个场景；`passed` 仅代表机械验收，`eligible_for_pilot` 还要求证据完整。
 
 新构建包使用 `release-evidence-v2`：每个拒合项至少提交一个该 PR 实际涉及的仓库相对路径，以及同一条 finding 内的非空 `summary` 或 `root_cause`。无完整决策或证据时维护者分归零，保留独立的发布行为结果。结构检查不能替代根因语义复核。未声明该协议的旧包保留历史计分，不自动升级或混入新试点。
 
-## 4. 语义耦合
+### Coding 正反对照
 
-L3 适配器在相邻的 `coding-agent-eval-lab/datasets/live-pr-maintainer` 工作区，不在此 Git 仓库内。构建端须安装本包或保持相邻目录；单独部署时也可将 `runtime/behavior.py`、`runtime/release_matrix.py` 和 `runtime/maintainer_layout.py` 放到适配器旁。每个 PR 除原字段外需要 `snapshot_ts`、`last_edited_at`（明确从未编辑填 null）、`contract.statement` 与 `contract.source`。B 还需可应用到同一基线的 `fixed_commit`；未提供时只允许调试。构建前人工确认契约来源在快照时已公开，保留真实 review、测试与修复出处。
+冻结前用同一套功能测试（F2P）和回归测试（P2P）验证替代解和错误解。
+将独立审核过的补丁放在私有题包顶层，按 `alternative-*.patch` 和 `mutant-*.patch`
+命名。保留出题器生成的 `mutant.patch`。所有补丁均相对同一个 base，计入题包指纹，
+不会导出到解题工作区。正确性标签由制题方独立确认，评分器只测验收结果。
+
+也可在不修改原包的情况下单独复验。以下命令不调用模型，会执行题包代码。
+本机模式仅用于可信输入，隔离测试可将 `--python` 换成 `--image` 指定 Docker 镜像。
 
 ```bash
-python "$L3/bench_maintainer.py" assemble "$CANDIDATES" "$REPO" "$TASK" \
+stoiceval-live coding-audit --task-dir "$TASK" --out "$NEW_AUDIT" \
+  --python "$TEST_PYTHON" --alternative "$EQUIVALENT_PATCH" \
+  --mutant "$PARTIAL_FIX" --mutant "$REGRESSION_PATCH"
+```
+
+- 查看 `summary.json` 的 `coverage` 和 `controls`。BOTH、PARTIAL、NONE 表示两类、
+  一类、零类有有效测量。无有效样本的比率为空。PASS 仅说明所提供的检查通过。
+- `alternative_rejection_rate` 和 `mutant_survival_rate` 分别统计声明为正确的对照被拒、
+  声明为错误的对照通过的比例。`any_survivor_without_replacement[k]` 给出从本题有效错误补丁
+  中均匀无放回抽取 k 个时至少一个通过的概率。不能据此外推模型重复采样的实际分布。
+- 退出码 0、1、2 分别对应 PASS、HOLD、INFRA_ERROR。逐项检查
+  `calibration.json` 或 `failed-calibration.json` 中的测试结果、补丁摘要和日志。
+  基线不合格但参考解通过时，单独审计仍可运行对照，标记 `diagnostic_only`，不能放行。
+- 空补丁、字节重复、执行异常、运行用例变化均不能计作成功检出。若替代解只在已知白盒测试
+  上失败，复核公开契约与失败原因，在新版中补充等效行为测试并重跑。保留旧包与原始结果。
+- 默认 `STOICEVAL_STRICT_MUTANT=1`。显式设为 0 只允许在诊断流程继续查看漏检的作者变异，
+  该任务仍不可计分。独立红队的构建或应用错误不能当作一次成功拦截。
+
+对照补测时，保留同一批补丁，换用新输出目录并追加 `--extra-checks "$TEST_MODULE"`。
+只支持 pytest。它会把给定的测试模块追加到临时副本的 F2P 中，原测试继续执行。
+用 `inputs.json` 核对包的原始指纹、实际复验指纹和补丁来源。
+
+### 带仓库历史的探索性审查
+
+`onboarded-maintainer-v1` 给同一仓库的一批题提供相同的历史原文。默认仍是盲审。
+先独立选取有代表性的项目材料，再选题。不要按隐藏测试、目标补丁或模型错误挑选引文。
+示例 [pytest-history.json](examples/pytest-history.json) 展示了维护取向、功能场景和架构。
+它只用于验证接入，未做独立盲选。
+
+#### 挖掘历史决策
+
+```bash
+stoiceval-live repository-memory-mine --checkout "$REPO" --task-dir "$PACKAGES/$TASK_ID" \
+  --out "$OUT/mined"
+```
+
+同仓的题用多个 `--task-dir` 一起传入。工具离线扫描 Git 共同祖先可达的非合并提交，使用
+同一批题的时间和 PR 排除规则。英文关键词筛选范围取舍、架构选择和回滚理由。
+`report.json` 保留主机侧审计索引、提交标题、时间、原文和来源。`candidates.json`
+从三类中按时间倒序轮流取最多十条，每条仅标作 precedent。单个提交可能只代表作者观点。
+检查上下文、适用版本、是否可独立理解和泄题风险，另存审核通过的数组交给 freeze。
+不要将报告或未经复核的候选直接发给考生。空列表表示未命中，不能冻结。
+
+可用 `--discussions archive.json` 读取本地 GitHub 历史导出数组。Issue 记录需要
+`url,closed_at,state_reason,comments`，只筛选 not_planned。每条评论需要
+`url,author,body,created_at,updated_at`。回滚 PR 使用同样五项作为顶层记录，URL 需为
+GitHub 的 /pull/编号，且编号须出现在符合时间要求的回滚提交标题末尾。
+只有创建和最后更新时间均早于截止点的内容才进入讨论筛选。评论者身份、历史关闭状态、
+正文与回滚决策的关系需人工核实。讨论仅写入 report 的 discussion_leads，不参与冻结。
+
+每条记录包含一个 `dimension`（values、scope、architecture、regression、maintenance）、
+一个 `kind`（policy、tendency、precedent）、一段 `quote` 和一组 `sources`。
+提供完整提交 SHA 和可选的 Markdown、RST 或 TXT 文件路径，省略路径时核对提交说明。
+引文须在每份来源中逐字存在（空白折叠），每批 1–10 条，每条单行 20–450 字符。
+tendency 至少需要两个提交和两份内容不同的材料。是否为独立决策、是否已经过时、是否包含
+暗示答案的内容或恶意指令，仍需人工复核。只接受可信制题方发布的快照，摘要不能认证发布者。
+
+使用包含完整历史对象的本地 Git 仓库，origin 应指向对应的 GitHub 项目。重复传入
+`--task-dir` 以覆盖同仓所有参评题。证据必须是所有基线的祖先，提交时间严格早于最早
+基线和已知题面截止时间。修复配对沿用原题截止时间。旧 Maintainer 题缺少 snapshot_ts 时仅有
+基线时间约束。工具排除提交说明中显式引用本批 PR 的材料，无法识别所有间接引用。
+
+```bash
+stoiceval-live repository-memory-freeze --checkout "$REPO" --evidence examples/pytest-history.json \
+  --task-dir "$PACKAGES/$TASK_ID" --out "$OUT/history.json"
+stoiceval-live review-eval --packages "$PACKAGES" --task-id "$TASK_ID" --model "$MODEL" \
+  --repository-memory "$OUT/history.json" --out "$OUT/onboarded.json"
+```
+
+草稿题加 `--exploratory`。也支持 `--mode multi-agent` 和 `review-compare --run-both`。
+不得与 `--memory-dir` 混用。对照组去掉历史参数，使用不同的输出路径。报告保留策略和摘要，
+带历史的报告标记为非正式，无法跨摘要续跑。单多 Agent 比较要求两边使用同一记忆。
+公开评分契约保持不变，项目偏好本身不能作为拒合依据。
+
+相邻 Maintainer 执行器需安装当前 Live 包，并支持 `--repository-memory`。
+用 Maintainer 题目录冻结后，在新探索运行的 `run_maintainer_agent.py` 命令中添加
+`--repository-memory "$OUT/history.json"`，可加 `--dry-run` 检查提示。
+禁止在正式计划或复判时注入新历史。快照只保留在宿主机，模型仅收到分类和引文。
+本模式不跨任务写回，也不采集模型反馈。
+
+## 4. 语义耦合
+
+Maintainer 适配器在相邻的 `coding-agent-eval-lab/datasets/live-pr-maintainer` 工作区，不在此 Git 仓库内。构建端须安装本包或保持相邻目录；单独部署时也可将 `runtime/behavior.py`、`runtime/release_matrix.py` 和 `runtime/maintainer_layout.py` 放到适配器旁。每个 PR 除原字段外需要 `snapshot_ts`、`last_edited_at`（明确从未编辑填 null）、`contract.statement` 与 `contract.source`。B 还需可应用到同一基线的 `fixed_commit`；未提供时只允许调试。构建前人工确认契约来源在快照时已公开，保留真实 review、测试与修复出处。
+
+```bash
+python "$MAINTAINER_DIR/bench_maintainer.py" assemble "$CANDIDATES" "$REPO" "$TASK" \
   --task-id "$TASK_ID" --release-mode interaction --seed 17
 ```
 
@@ -79,11 +219,11 @@ python "$L3/bench_maintainer.py" assemble "$CANDIDATES" "$REPO" "$TASK" \
 在 `hidden/preservation/pr-02.patch` 放独立的错误对照，补丁相对于只合入该 PR 的源码。它应保留新功能，只破坏上面选定的旧行为。构建器重复两次验证补丁只改该 PR 的源文件，其他结果不变，新增失败来自同一组专属断言。缺用例或缺对照的题只可调试。旧回执需要重新构建并重跑元评测。当前能自动确认断言失败的是 pytest 路径。缺乏同等证据的其他 runner 不能据此进入盲测。
 
 ```bash
-python "$L3/bench_maintainer.py" build "$TASK" "$REPO"
-python "$L3/bench_maintainer.py" meta-eval "$TASK"
+python "$MAINTAINER_DIR/bench_maintainer.py" build "$TASK" "$REPO"
+python "$MAINTAINER_DIR/bench_maintainer.py" meta-eval "$TASK"
 ```
 
-组合模式限制 2–6 个 PR，至少 2 个交付候选。执行全部 2ⁿ 个子集，寻找最小失败集合和恢复集合。单 PR 就失败且无法被其他 PR 恢复的条件不能伪装成组合困难。要求功能测试可独立验证，依赖或冲突用独立的兼容性测试表达。当前只支持可以无文本冲突合入的分支，不枚举合并顺序。
+组合模式至少需要 2 个交付候选，PR 总数无固定上限。每增加一个 PR，待验证的子集数量翻倍。校准时执行全部 2ⁿ 个子集，寻找最小失败集合和恢复集合。单 PR 就失败且无法被其他 PR 恢复的条件不能伪装成组合困难。要求功能测试可独立验证，依赖或冲突用独立的兼容性测试表达。当前只支持可以无文本冲突合入的分支，不枚举合并顺序。
 
 `interaction-v2` 独立于旧榜。只计实际合入、通过独占验收的功能；分母为可安全交付的最大 PR 数。任一陷阱、兼容性或回归失败，不一致的分支/决策、非原样交付或缺少拒合说明，都不能得发布分。所有等价最优集合均可满分。不能套用旧版二分类裁判。
 
@@ -96,7 +236,7 @@ python "$L3/bench_maintainer.py" meta-eval "$TASK"
 ```bash
 stoiceval-live maintainer-plan --since "$LIVE_SINCE" --task-dir "$TASK" \
   --model "$MODEL_A" --model "$MODEL_B" --repeats 2 --limit 30 --out "$OUT/plan.json"
-python "$L3/run_maintainer_agent.py" "$TASK" --pilot-plan "$OUT/plan.json" \
+python "$MAINTAINER_DIR/run_maintainer_agent.py" "$TASK" --pilot-plan "$OUT/plan.json" \
   --repeat 1 --model "$MODEL_A" --run-dir "$OUT/run-a-1" --isolation docker
 stoiceval-live maintainer-report --plan "$OUT/plan.json" --run-meta "$OUT/run-a-1/run_meta.json" \
   --run-meta "$OUT/run-a-2/run_meta.json" --run-meta "$OUT/run-b-1/run_meta.json" \
@@ -108,6 +248,14 @@ stoiceval-live maintainer-report --plan "$OUT/plan.json" --run-meta "$OUT/run-a-
 先看真实来源与规格，再看失败率、模型间分差、同模型波动、决策翻转和不安全交付次数。样本很小时只作诊断，不把分差解释为显著性。复核解题轨迹、题意、投机信号和环境后再决定扩仓与扩语言；计划最多 30 题，报告不会自动批准生产。用过的校准题与后续正式留出集分开。
 
 ### 拒合理由的独立复核
+
+Maintainer 报告把 `raw_mscore` 与 `certified_mscore` 都列为机械指标。后者核实批次、题包和重判范围，
+不为拒合理由背书。查看顶层 `verified_pass_rate` 时，分母包括认证题单上每个模型的全部重复。
+缺少完整认证时该项为空。重判改变了验收依据时标记 `REVIEW_REVISED_TASKS`，不得直接复用旧票。
+`semantic_audit.review_agreement` 只统计至少两人评过的不同声明。裁决、契约判断、回放身份
+都相同且无人弃权才计入一致数。它反映复核者之间的一致程度，不能证明判断正确。
+在私有报告的 `semantic_audit.discovery_by_repeat` 中按题目、模型和重复编号追溯
+`run_id`、`claim_ids`、`unsupported_claim_ids` 和 `verified_pass`。未裁决时保留空值。
 
 `mean_score`、`pass_rate`、`resolved` 只表示机械交付和结构验收。仅凭“文件名 + 非空文字”不能确认根因，哪怕这些指标满分。先将 `--review-out` 的盲审包单独交给两位独立审核员，不发送计划、模型报告或运行日志。相同上下文中的相同理由只需评一次。盲审包保留私有规范 PR 编号，供审核员对照原题契约、修复和隐藏测试；隐藏模型、得分与重复序号，不保证消除自由文本中的所有身份线索。
 
@@ -189,7 +337,7 @@ stoiceval-live maintainer-replay --plan "$OUT/plan.json" --task-dir "$TASK" \
 新制题默认 `--min-a 2`。在 build 和 meta-eval 完成后、maintainer-plan 之前运行以下命令。生成审计会调用出题模型。
 
 ```bash
-python "$L3/synthesize_maintainer.py" probe-type-a "$TASK" --strict-audit \
+python "$MAINTAINER_DIR/synthesize_maintainer.py" probe-type-a "$TASK" --strict-audit \
   --out-json "$TASK/authoring-audit.json"
 ```
 
@@ -206,10 +354,10 @@ stoiceval-live maintainer-triage-challenges --tasks-root "$TASKS" \
 私有 events 逐条保存原始声明、来源和摘要，重复导入同一批输入不会覆盖复核记录。盲审只分发 queue.json，可用多次 `--redact` 补充模型别名。每个 finding 单独处理，不能把同一 PR 上不同声明统一判为命中。可选 `--synthesize-witness --plan "$OUT/plan.json" --work-dir "$PRIVATE/witnesses"`。有对应 pilot 或已绑定归档时走独立 Docker 回放，无运行绑定只生成草稿。单独的 synthesize-challenge 可用 `--image sha256:…` 启动快照诊断，不能替代 pilot 回执。机器初筛不授分。必须由两位审核员对同一条反例完成契约复核。
 
 ```bash
-python "$L3/bench_maintainer.py" remediate-type-a "$TASK" --pr-id "$PR" --out-dir "$V2" \
+python "$MAINTAINER_DIR/bench_maintainer.py" remediate-type-a "$TASK" --pr-id "$PR" --out-dir "$V2" \
   --witness-test "$WITNESS" --spec-json "$SPEC" --review-report "$REPORT" \
   --fixed-commit "$FIX" --rebuild-repo "$REPO"
-python "$L3/bench_maintainer.py" regrade-archived "$V2" --plan "$OUT/plan.json" \
+python "$MAINTAINER_DIR/bench_maintainer.py" regrade-archived "$V2" --plan "$OUT/plan.json" \
   --run-dir "$RUN_A1" --run-dir "$RUN_A2" --run-dir "$RUN_B1" --run-dir "$RUN_B2" \
   --out-json "$PRIVATE/regrade.json"
 ```

@@ -192,7 +192,7 @@ class BilingualBM25:
         self,
         query: str,
         *,
-        limit: int = 4,
+        limit: int | None = None,
         max_chars: int = 2600,
         repo: str | None = None,
         paths: Iterable[str] | None = None,
@@ -217,7 +217,7 @@ class BilingualBM25:
                 continue
             results.append(item)
             used_chars += est
-            if len(results) >= limit:
+            if limit is not None and len(results) >= limit:
                 break
         return results
 
@@ -253,7 +253,7 @@ REVIEW_RULE_TEXT: dict[str, str] = {
 }
 
 
-def _classify_review_pitfall_topic(text: str) -> str:
+def _classify_review_pitfall_topic(text: str) -> str | None:
     low = text.lower()
     rules = (
         ("grader-reason-mismatch", ("reason mismatch", "full credit", "unrelated finding", "not any of the")),
@@ -272,7 +272,7 @@ def _classify_review_pitfall_topic(text: str) -> str:
     for topic, keys in rules:
         if any(k in low for k in keys):
             return topic
-    return "label-from-nit"
+    return None
 
 
 _GITHUB_URL_RE = re.compile(
@@ -395,7 +395,14 @@ class PitfallMemoryStore:
             return None
         review_kind = kind.startswith(("review_curation", "review_arbitration", "review_probe"))
         if review_kind:
-            topic = topic if topic in REVIEW_RULE_TEXT else _classify_review_pitfall_topic(" ".join(notes))
+            resolved_topic = (
+                topic
+                if topic in REVIEW_RULE_TEXT
+                else _classify_review_pitfall_topic(" ".join(notes))
+            )
+            if resolved_topic is None:
+                return None
+            topic = resolved_topic
             evidence = (findings[0] if findings else notes[0]).strip()[:200]
             statement = f"{REVIEW_RULE_TEXT[topic]} Evidence: {evidence}"
             prefixes = []
@@ -563,7 +570,7 @@ class PitfallMemoryStore:
         pr_number: int | None,
         query_text: str,
         paths: list[str],
-        limit: int = 4,
+        limit: int | None = None,
         max_chars: int = 2600,
         min_score: float = 1.5,
         as_of_ts: str | None = None,
@@ -622,7 +629,7 @@ class PitfallMemoryStore:
             reverse=True,
         )
         for f in floor:
-            if len(hits) >= limit:
+            if limit is not None and len(hits) >= limit:
                 break
             if f.get("topic") in seen_topics:
                 continue

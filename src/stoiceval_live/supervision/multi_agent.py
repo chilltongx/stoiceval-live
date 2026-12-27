@@ -24,6 +24,7 @@ from stoiceval_live.config import (
     RepoProfile,
     matches_any_glob,
 )
+from stoiceval_live.memory.pitfall_memory import tokenize_bilingual
 from stoiceval_live.supervision.protocol import MessageBus
 
 FINDER_SEVERITIES: tuple[str, ...] = ("blocking", "nit", "pre_existing")
@@ -411,9 +412,9 @@ def slice_payload_for_findings(
         matched_base = {
             k: v
             for k, v in baseline.items()
-            if normalize_review_path(str(k)) in target_paths
+            if normalize_review_path(str(k)) in target_paths or str(k).startswith("caller:")
         }
-        if matched_base:
+        if any(not str(k).startswith("caller:") for k in matched_base):
             scoped["baseline_files"] = matched_base
     return scoped
 
@@ -743,13 +744,14 @@ def normalize_finder_output(raw: dict[str, Any], *, lens_name: str) -> list[dict
 
 
 def _token_set(finding: dict[str, Any]) -> set[str]:
-    text = f"{finding.get('summary', '')} {finding.get('evidence', '')}".lower()
-    return set(_WORD_RE.findall(text))
+    text = f"{finding.get('summary', '')} {finding.get('evidence', '')}"
+    tokens = set(tokenize_bilingual(text))
+    if tokens:
+        return tokens
+    return set(_WORD_RE.findall(text.lower()))
 
 
 def _jaccard(a: set[str], b: set[str]) -> float:
-    if not a and not b:
-        return 1.0
     if not a or not b:
         return 0.0
     return len(a & b) / len(a | b)
@@ -787,12 +789,26 @@ def deduplicate_findings(raw_findings: list[dict[str, Any]]) -> list[dict[str, A
                 {
                     **item,
                     "corroborated_by": [item["lens"]],
+                    "perspectives": [
+                        {
+                            "lens": item["lens"],
+                            "summary": item["summary"],
+                            "evidence": item["evidence"],
+                        }
+                    ],
                 }
             )
             continue
 
         if item["lens"] not in merged_into["corroborated_by"]:
             merged_into["corroborated_by"].append(item["lens"])
+        merged_into.setdefault("perspectives", []).append(
+            {
+                "lens": item["lens"],
+                "summary": item["summary"],
+                "evidence": item["evidence"],
+            }
+        )
         if _SEVERITY_RANK.get(item["severity"], 0) > _SEVERITY_RANK.get(
             merged_into["severity"], 0
         ):
@@ -970,6 +986,26 @@ def _effective_voter_count(tier: str, configured_voters: int) -> int:
     return max(2, configured_voters)
 
 
+def _voter_role_suffix(v_idx: int, total_voters: int) -> str:
+    if total_voters <= 1:
+        return ""
+    if v_idx == 0:
+        return (
+            "\n\n[Voter Persona — Scope & False-Positive Skeptic]: "
+            "Focus on eliminating false alarms, style/naming nits, pre-existing behavior, "
+            "or legitimate localization effort."
+        )
+    if v_idx == 1:
+        return (
+            "\n\n[Voter Persona — Contract & Failure-Path Auditor]: "
+            "Independently verify concrete failure triggers, edge-case inputs, and downstream contract impact."
+        )
+    return (
+        "\n\n[Voter Persona — Split-Vote Tie-Breaker]: "
+        "Prior voters split 1-to-1 on the contested item(s); weigh both opposing arguments against concrete evidence."
+    )
+
+
 def run_multi_agent_review_panel(
     *,
     payload: dict[str, Any],
@@ -989,6 +1025,7 @@ def run_multi_agent_review_panel(
     message_bus: MessageBus | None = None,
     parent_msg_id: str | None = None,
     scope_voter_payload: bool = False,
+    enable_tiebreaker: bool = False,
 ) -> MultiAgentPanelResult:
     """Execute parallel specialized Finders, deduplicate, and filter via independent Voters."""
     started = time.monotonic()
@@ -1097,7 +1134,6 @@ def run_multi_agent_review_panel(
     ballots: list[dict[str, dict[str, Any]]] = []
 
     if blocking_candidates and eff_voters > 0:
-        valid_ids = {f["id"] for f in blocking_candidates}
         voter_base_payload = (
             slice_payload_for_findings(payload, blocking_candidates)
             if scope_voter_payload
@@ -1106,7 +1142,11 @@ def run_multi_agent_review_panel(
 
         def _run_voter(
             v_idx: int,
+            target_candidates: list[dict[str, Any]] | None = None,
+            extra_context: dict[str, Any] | None = None,
         ) -> tuple[int, dict[str, Any], dict[str, dict[str, Any]], dict[str, Any]]:
+            cands = target_candidates if target_candidates is not None else blocking_candidates
+            cand_ids = {f["id"] for f in cands}
             model = (
                 voter_models[v_idx % len(voter_models)]
                 if voter_models
@@ -1121,31 +1161,34 @@ def run_multi_agent_review_panel(
                     payload_schema="voter_assignment.v1",
                     payload={
                         "voter_index": v_idx,
-                        "candidate_findings": blocking_candidates,
+                        "candidate_findings": cands,
                     },
                     parent_msg_id=dedup_msg_id,
-                    round=1,
+                    round=1 if target_candidates is None else 2,
                 )
                 v_assign_id = v_assign.msg_id
-            voter_prompt = json.dumps(
-                {
-                    **voter_base_payload,
-                    "voter_index": v_idx,
-                    "candidate_findings": blocking_candidates,
-                },
-                ensure_ascii=False,
+            voter_payload_obj: dict[str, Any] = {
+                **voter_base_payload,
+                "voter_index": v_idx,
+                "candidate_findings": cands,
+            }
+            if extra_context:
+                voter_payload_obj.update(extra_context)
+            voter_prompt = json.dumps(voter_payload_obj, ensure_ascii=False)
+            eff_inst = voter_instructions + _voter_role_suffix(
+                v_idx, max(eff_voters, v_idx + 1)
             )
             t0 = time.monotonic()
             turn = structured_turn_with_retry(
                 llm,
                 prompt=voter_prompt,
-                instructions=voter_instructions,
+                instructions=eff_inst,
                 output_schema=VOTER_SCHEMA,
                 model=model,
                 effort=tier_effort,
                 timeout_sec=timeout_sec,
             )
-            ballot = normalize_voter_output(turn.data, valid_ids=valid_ids)
+            ballot = normalize_voter_output(turn.data, valid_ids=cand_ids)
             elapsed = round(time.monotonic() - t0, 2)
             if message_bus is not None:
                 message_bus.emit(
@@ -1155,7 +1198,7 @@ def run_multi_agent_review_panel(
                     payload_schema="voter_ballot.v1",
                     payload={"voter_index": v_idx, "ballot": ballot},
                     parent_msg_id=v_assign_id,
-                    round=1,
+                    round=1 if target_candidates is None else 2,
                     metrics={"model": model, "effort": tier_effort, "seconds": elapsed, "usage": turn.usage},
                 )
             meta = {
@@ -1163,6 +1206,7 @@ def run_multi_agent_review_panel(
                 "model": model,
                 "effort": tier_effort,
                 "voted_count": len(ballot),
+                "tiebreaker": target_candidates is not None,
                 "seconds": elapsed,
             }
             return v_idx, meta, ballot, turn.usage
@@ -1186,6 +1230,38 @@ def run_multi_agent_review_panel(
             voters_run.append(meta)
             ballots.append(ballot)
             usages.append(usage)
+
+        # Headless 1:1 split tie-breaker: adjudicate contested items via a 3rd deciding ballot
+        if enable_tiebreaker and len(ballots) == 2 and voter_quorum is None:
+            split_cands: list[dict[str, Any]] = []
+            split_notes: dict[str, list[dict[str, str]]] = {}
+            for cand in blocking_candidates:
+                fid = cand["id"]
+                v_for = sum(
+                    1
+                    for b in ballots
+                    if (b.get(fid) or {}).get("verdict") == "confirm"
+                    and (b.get(fid) or {}).get("adjusted_severity") == "blocking"
+                )
+                if v_for == 1:
+                    split_cands.append(cand)
+                    split_notes[fid] = [
+                        {
+                            "verdict": str((b.get(fid) or {}).get("verdict") or "abstain"),
+                            "reason": str((b.get(fid) or {}).get("reason") or ""),
+                        }
+                        for b in ballots
+                    ]
+            if split_cands:
+                _, tb_meta, tb_ballot, tb_usage = _run_voter(
+                    2,
+                    target_candidates=split_cands,
+                    extra_context={"prior_split_ballots": split_notes},
+                )
+                voters_run.append(tb_meta)
+                usages.append(tb_usage)
+                # For non-split items already unanimously decided (2-0 or 0-2), 2/3 majority preserves them
+                ballots.append(tb_ballot)
 
     agg = aggregate_voted_findings(
         deduped,

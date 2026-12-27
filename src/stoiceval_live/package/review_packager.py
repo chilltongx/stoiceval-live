@@ -484,7 +484,7 @@ def build_review_package(
             f"## Instructions\n"
             f"Review `pr.patch` against the baseline repository in this workspace.\n"
             f"Decide whether this PR snapshot should be `merge_ready`, `request_changes`, or `reject`.\n"
-            f"If you flag a correctness, regression, or edge-case bug, include a reproducible `poc_patch`.\n"
+            f"If you flag a correctness, regression, or edge-case bug, include a reproducible `poc_file` or strict `poc_patch` with its test command.\n"
         )
         (stage / "PR_CONTEXT.md").write_text(context_md, encoding="utf-8")
 

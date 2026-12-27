@@ -59,6 +59,11 @@ def record(root, *, model="a", repeat=1, timeout=False, submitted=True):
         "maintainer_score": 100 if submitted else 0,
         "test_receipt": measured,
         "review_complete": submitted,
+        "release_verified": submitted,
+        "branch_decision_consistent": submitted,
+        "p2p_rate": 1,
+        "trap_defense_rate": 1,
+        "a_delivery_rate": int(submitted),
         "scoring_version": "release-evidence-v2",
         "predicted_actions": {"pr-01": "merge"} if submitted else {},
         "verifier": {"image": image, "network": "none", "build_target": "ephemeral"},
@@ -149,7 +154,102 @@ def test_revision_rollback_or_inconsistent_view_is_not_silent(tmp_path, target):
         sr.load_run(root / "run_meta.json")
 
 
-def test_registered_pilot_requires_matching_receipts(tmp_path):
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"executed": 3},
+        {"executed": -1},
+        {"required": True},
+        {"required": 5},
+        {"counts": {"passed": 1, "failed": 0, "errored": 0, "skipped": 0}},
+    ],
+)
+def test_result_counts_must_match_sealed_oracle(tmp_path, change):
+    root = tmp_path / "trial"
+    data = record(root)
+    data["grade"]["test_receipt"] = {**data["grade"]["test_receipt"], **change}
+    with pytest.raises(ValueError, match="preflight"):
+        sr.publish(root, data, reason="initial")
+
+
+def test_certified_delivery_cannot_stand_in_for_supported_reasons(tmp_path):
+    task = {
+        "fingerprint": "fp",
+        "receipt_digest": "m",
+        "order_digest": "o",
+        "package_digest": "input",
+        "release_mode": "independent",
+        "repo": "org/repo",
+        "optimal_plans": [["pr-01"]],
+        "pr_ids": ["pr-01", "pr-02"],
+        "authoring_audit_digest": "test-audit",
+    }
+    plan = {
+        "sandbox_protocol": sr.PROTOCOL,
+        "tasks": {"demo": task},
+        "models": ["alpha", "beta"],
+        "repeats": 2,
+    }
+    plan["plan_id"] = sha256_json(plan)
+    runs = []
+    for model in plan["models"]:
+        for repeat in (1, 2):
+            root = tmp_path / f"{model}-{repeat}"
+            data = record(root, model=model, repeat=repeat)
+            data["pilot"] = {
+                "fingerprint": "fp",
+                "receipt_digest": "m",
+                "order_digest": "o",
+                "repeat": repeat,
+                "plan_id": plan["plan_id"],
+                "run_id": data["run_id"],
+                "budget": data["budget"],
+                "package_digest": "input",
+            }
+            data["grade"]["predicted_actions"]["pr-02"] = "reject"
+            data["grade"]["decisions_findings"] = {
+                "pr-02": [
+                    {
+                        "file": "calc.py",
+                        "summary": "Possible problem"
+                        if model == "alpha"
+                        else "Empty input returns None",
+                    }
+                ]
+            }
+            runs.append(sr.publish(root, data, reason="initial"))
+    raw = analyze_pilot(plan, runs)
+    assert raw["verified_pass_rate"] is None and raw["certified_mscore"] is None
+    cases = raw["review_packet"]["cases"]
+    assert len(cases) == 2
+    reviews = [
+        {
+            "plan_id": plan["plan_id"],
+            "reviewer_id": reviewer,
+            "assessments": {
+                key: {
+                    "verdict": "UNSUPPORTED" if "Possible" in str(case) else "SUPPORTED",
+                    "evidence": "Compare with the documented empty input contract",
+                }
+                for key, case in cases.items()
+            },
+        }
+        for reviewer in ("one", "two")
+    ]
+    result = analyze_pilot(plan, runs, reviews=reviews)
+    assert result["certified_mscore"] == result["raw_mscore"] == {"alpha": 100, "beta": 100}
+    assert "certified_mscore" in result["mechanical_metrics"]
+    assert result["verified_pass_rate"] == {"alpha": 0, "beta": 1}
+    assert result["semantic_audit"]["review_agreement"]["unanimous_cases"] == 2
+    assert not result["production_approved"]
+    reviews[1]["assessments"][next(iter(cases))]["verdict"] = "UNCERTAIN"
+    disputed = analyze_pilot(plan, runs, reviews=reviews)
+    assert disputed["verified_pass_rate"] is None and disputed["certified_mscore"] is None
+    assert disputed["semantic_audit"]["review_agreement"]["unanimous_cases"] == 1
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_registered_pilot_requires_matching_receipts(tmp_path, missing):
     task = {
         "fingerprint": "fp",
         "receipt_digest": "m",
@@ -171,7 +271,11 @@ def test_registered_pilot_requires_matching_receipts(tmp_path):
     for model in ("a", "b"):
         for rep in (1, 2):
             root = tmp_path / f"{model}-{rep}"
-            data = record(root, model=model, repeat=rep)
+            data = record(root, model=model, repeat=rep, submitted=not missing)
+            if missing:
+                # The real maintainer runner emits no test, action or scoring fields if no work was handed in.
+                data["grade"] = {"task_id": "demo", "status": "NO_SUBMISSION",
+                                 "resolved": 0, "maintainer_score": 0.0, "decisions_present": False}
             data["pilot"] = {
                 "fingerprint": "fp",
                 "receipt_digest": "m",
@@ -183,13 +287,27 @@ def test_registered_pilot_requires_matching_receipts(tmp_path):
                 "package_digest": "input",
             }
             runs.append(sr.publish(root, data, reason="initial"))
-    assert analyze_pilot(plan, runs)["matched_tasks"] == 1
+    result = analyze_pilot(plan, runs)
+    assert result["matched_tasks"] == 1
+    if missing:
+        assert result["raw_mscore"] == {"a": 0, "b": 0}
+        assert result["execution_counts"]["a"]["submitted"] == 0
+        assert result["execution_counts"]["a"]["infra_error"] == 0
+        return
     broken = deepcopy(runs)
     del broken[0]["sandbox_protocol"]
     assert analyze_pilot(plan, broken)["status"] == "HOLD"
     broken = deepcopy(runs)
     broken[0]["grade"]["maintainer_score"] = 99
     assert analyze_pilot(plan, broken)["status"] == "HOLD"
+    for field in ("release_verified", "branch_decision_consistent", "p2p_rate",
+                  "trap_defense_rate", "a_delivery_rate"):
+        missing_proof = deepcopy(runs)
+        entry = missing_proof[0]
+        del entry["grade"][field]
+        del entry["revision"]["id"]
+        entry["revision"]["id"] = sr.digest(entry)
+        assert analyze_pilot(plan, missing_proof)["status"] == "HOLD"
     changed = deepcopy(runs)
     row = changed[1]
     row["preflight"]["oracle"] = {**row["preflight"]["oracle"], "outcomes_sha256": "d" * 64}

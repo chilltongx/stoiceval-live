@@ -13,6 +13,7 @@ from typing import Any
 
 from stoiceval_live.adapters.llm import StructuredLLMProvider
 from stoiceval_live.config import EngineConfig
+from stoiceval_live.memory.authoring_dream import AuthoringDreamKB
 from stoiceval_live.memory.pitfall_memory import PitfallMemoryStore
 from stoiceval_live.package.packager import unpack_blind_workspace
 from stoiceval_live.runtime.runners import get_runner
@@ -235,6 +236,7 @@ def author_task(
     llm: StructuredLLMProvider,
     config: EngineConfig,
     memory_store: PitfallMemoryStore | None = None,
+    dream_kb: AuthoringDreamKB | None = None,
     review_feedback: dict[str, Any] | None = None,
     previous_draft: dict[str, Any] | None = None,
 ) -> Path:
@@ -243,22 +245,40 @@ def author_task(
     task_mode = str(meta.get("task_mode") or "feature_contract")
     runner_name = str(meta.get("runner") or "pytest")
     adapter = get_runner(runner_name)
+    target_paths = list(meta.get("source_paths") or []) + list(meta.get("test_paths") or [])
+    pr_num = _extract_pr_number(meta)
+    query_text = (
+        (source_dir / "instruction.md").read_text(encoding="utf-8")[:600]
+        + " "
+        + " ".join(target_paths)
+    )
 
     snap_hash: str | None = None
     pitfalls: list[dict[str, Any]] = []
     if config.enable_pitfall_memory and memory_store is not None:
-        target_paths = list(meta.get("source_paths") or []) + list(meta.get("test_paths") or [])
-        query_text = (
-            (source_dir / "instruction.md").read_text(encoding="utf-8")[:600]
-            + " "
-            + " ".join(target_paths)
-        )
         snap_hash, pitfalls = memory_store.retrieve_for_task(
             repo=str(meta.get("repo", "")),
             task_id=str(meta.get("id") or source_dir.name),
-            pr_number=_extract_pr_number(meta),
+            pr_number=pr_num,
             query_text=query_text,
             paths=target_paths,
+        )
+
+    eff_dream_kb = dream_kb or (
+        AuthoringDreamKB(Path(config.authoring_kb_dir)) if config.authoring_kb_dir else None
+    )
+    dream_snap_hash: str | None = None
+    dream_rules: list[dict[str, Any]] = []
+    if eff_dream_kb is not None:
+        kb_mode = "a_feature" if task_mode == "feature_contract" else "b_trap"
+        dream_snap_hash, dream_rules = eff_dream_kb.retrieve_for_authoring(
+            repo=str(meta.get("repo", "")),
+            runner=runner_name,
+            mode=kb_mode,
+            task_id=str(meta.get("id") or source_dir.name),
+            pr_number=pr_num,
+            paths=target_paths,
+            query_text=query_text,
         )
 
     is_rework = bool(review_feedback)
@@ -289,6 +309,17 @@ def author_task(
                 ).hexdigest()
             }
         )
+    if dream_rules:
+        key_parts.append(
+            {
+                "dream_kb_sha256": hashlib.sha256(
+                    json.dumps(
+                        [(r.get("rule_id"), r.get("directive")) for r in dream_rules],
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                ).hexdigest()
+            }
+        )
     if is_rework:
         key_parts.append({"review_feedback": review_feedback})
 
@@ -303,61 +334,77 @@ def author_task(
         if dest.is_dir():
             return dest
         receipt = folder / "draft.json"
-        if not receipt.exists():
-            inputs: dict[str, Any] = {
-                name: (
-                    compact_test_patch_for_review((source_dir / name).read_text(encoding="utf-8"))
-                    if name == "tests.patch"
-                    else (source_dir / name).read_text(encoding="utf-8")
-                )
-                for name in TASK_FILES
-            }
-            inputs["task_mode"] = task_mode
-            if pitfalls:
-                inputs["authoring_pitfalls_memory"] = {
-                    "warning": "Historical authoring lessons; use to prevent regressions, never leak into instruction.",
-                    "snapshot_hash": snap_hash,
-                    "notes": pitfalls,
-                }
-            if is_rework:
-                inputs["review_feedback"] = review_feedback
-                if previous_draft:
-                    inputs["previous_author_draft"] = {
-                        k: previous_draft.get(k)
-                        for k in ("instruction", "counterexample", "mutation", "pytest")
-                    }
-            turn = llm.structured_turn(
-                prompt=json.dumps(inputs, ensure_ascii=False),
-                instructions=instructions,
-                output_schema=schema,
-                model=config.author_model,
-                effort=config.reasoning_effort,
-                timeout_sec=config.llm_timeout_sec,
-            )
-            atomic_write_json(
-                receipt,
-                {
-                    "draft": turn.data,
-                    "source": source_key,
-                    "task_mode": task_mode,
-                    "model": config.author_model,
-                    "effort": config.reasoning_effort,
-                    "rework_round": (review_feedback or {}).get("round", 0) if is_rework else 0,
-                    "author_memory_snapshot": snap_hash,
-                    "author_memory_fact_ids": [p["id"] for p in pitfalls],
-                    "usage": turn.usage,
-                    **turn.metadata,
-                },
-            )
+        if receipt.exists() and not dest.is_dir():
+            # Clean up any stale unpromoted draft from a previously aborted run so cache never deadlocks
+            receipt.unlink(missing_ok=True)
 
-        record = json.loads(receipt.read_text(encoding="utf-8"))
+        inputs: dict[str, Any] = {
+            name: (
+                compact_test_patch_for_review((source_dir / name).read_text(encoding="utf-8"))
+                if name == "tests.patch"
+                else (source_dir / name).read_text(encoding="utf-8")
+            )
+            for name in TASK_FILES
+        }
+        inputs["task_mode"] = task_mode
+        if pitfalls:
+            inputs["authoring_pitfalls_memory"] = {
+                "warning": "Historical authoring lessons; use to prevent regressions, never leak into instruction.",
+                "snapshot_hash": snap_hash,
+                "notes": pitfalls,
+            }
+        if dream_rules:
+            inputs["authoring_dream_kb"] = {
+                "warning": "3-Tier Dream KB rules; apply to tests/contracts, never leak rule IDs into instruction.",
+                "snapshot_hash": dream_snap_hash,
+                "rules": [
+                    {
+                        "rule_id": r["rule_id"],
+                        "tier": r["tier"],
+                        "title": r["title"],
+                        "directive": r["directive"],
+                    }
+                    for r in dream_rules
+                ],
+            }
+        if is_rework:
+            inputs["review_feedback"] = review_feedback
+            if previous_draft:
+                inputs["previous_author_draft"] = {
+                    k: previous_draft.get(k)
+                    for k in ("instruction", "counterexample", "mutation", "pytest")
+                }
+        turn = llm.structured_turn(
+            prompt=json.dumps(inputs, ensure_ascii=False),
+            instructions=instructions,
+            output_schema=schema,
+            model=config.author_model,
+            effort=config.reasoning_effort,
+            timeout_sec=config.llm_timeout_sec,
+        )
+        record: dict[str, Any] = {
+            "draft": turn.data,
+            "source": source_key,
+            "task_mode": task_mode,
+            "model": config.author_model,
+            "effort": config.reasoning_effort,
+            "rework_round": (review_feedback or {}).get("round", 0) if is_rework else 0,
+            "author_memory_snapshot": snap_hash,
+            "author_memory_fact_ids": [p["id"] for p in pitfalls],
+            "dream_kb_snapshot": dream_snap_hash,
+            "dream_kb_rule_ids": [r["rule_id"] for r in dream_rules],
+            "usage": turn.usage,
+            **turn.metadata,
+        }
+
         draft = record["draft"]
         if (
-            draft.get("decision") != "draft"
+            not isinstance(draft, dict)
+            or draft.get("decision") != "draft"
             or not str(draft.get("instruction") or "").strip()
             or not str(draft.get("counterexample") or "").strip()
         ):
-            raise AuthorHold(f"Authoring skipped or incomplete; inspect {receipt}")
+            raise AuthorHold(f"Authoring skipped or incomplete for {source_dir.name}")
 
         ref_patch = (source_dir / "reference.patch").read_text(encoding="utf-8")
         tests_patch = (source_dir / "tests.patch").read_text(encoding="utf-8")
@@ -385,7 +432,6 @@ def author_task(
                 enable_anti_overhinting=config.enable_anti_overhinting,
             )
             if leak_violations:
-                # 1 bounded auto-sanitize retry before failing the task
                 try:
                     sanitize_prompt = json.dumps(
                         {
@@ -431,7 +477,6 @@ def author_task(
                             record["draft"] = draft
                             record["auto_sanitized"] = True
                             record["auto_sanitize_violations"] = leak_violations
-                            atomic_write_json(receipt, record)
                             leak_violations = []
                         else:
                             leak_violations = retry_leaks
@@ -440,19 +485,18 @@ def author_task(
             if leak_violations:
                 raise AuthorHold("Draft anti-leakage gate failed: " + "; ".join(leak_violations))
 
-        with tempfile.TemporaryDirectory(dir=folder) as td:
-            stage = Path(td) / "task"
-            copy_task_tree(source_dir, stage)
-            (stage / "instruction.md").write_text(
-                str(draft["instruction"]).strip() + "\n", encoding="utf-8"
+        def _stage_and_validate_artifacts(cur_draft: dict[str, Any], stage_dir: Path) -> None:
+            copy_task_tree(source_dir, stage_dir)
+            (stage_dir / "instruction.md").write_text(
+                str(cur_draft["instruction"]).strip() + "\n", encoding="utf-8"
             )
-            if draft.get("mutation") is not None:
-                synthesize_mutant_patch(source_dir, draft["mutation"], stage / "mutant.patch")
+            if cur_draft.get("mutation") is not None:
+                synthesize_mutant_patch(source_dir, cur_draft["mutation"], stage_dir / "mutant.patch")
 
-            stage_meta = json.loads((stage / "source.json").read_text(encoding="utf-8"))
+            stage_meta = json.loads((stage_dir / "source.json").read_text(encoding="utf-8"))
             meta_changed = False
-            drop_checks = set(draft.get("drop_checks") or [])
-            extra_tests = str(draft.get("pytest") or "").strip()
+            drop_checks = set(cur_draft.get("drop_checks") or [])
+            extra_tests = str(cur_draft.get("pytest") or "").strip()
             if drop_checks:
                 remaining_all = [c for c in stage_meta.get("checks", []) if c not in drop_checks]
                 if remaining_all or extra_tests:
@@ -466,7 +510,7 @@ def author_task(
                             c for c in stage_meta["p2p_checks"] if c not in drop_checks
                         ]
                     meta_changed = True
-            if draft.get("drop_required_modules") and "required_modules" in stage_meta:
+            if cur_draft.get("drop_required_modules") and "required_modules" in stage_meta:
                 stage_meta.pop("required_modules", None)
                 meta_changed = True
             if extra_tests:
@@ -475,7 +519,7 @@ def author_task(
                 if syntax_err is not None:
                     raise AuthorHold(f"Author supplementary test syntax error: {syntax_err}")
                 lines = (extra_tests + "\n").splitlines(keepends=True)
-                with (stage / "tests.patch").open("a", encoding="utf-8") as fd:
+                with (stage_dir / "tests.patch").open("a", encoding="utf-8") as fd:
                     fd.write(
                         f"diff --git a/{extra_path} b/{extra_path}\n"
                         f"new file mode 100644\n--- /dev/null\n+++ b/{extra_path}\n"
@@ -491,7 +535,75 @@ def author_task(
                     test_paths.append(extra_path)
                 meta_changed = True
             if meta_changed:
-                atomic_write_json(stage / "source.json", stage_meta)
+                atomic_write_json(stage_dir / "source.json", stage_meta)
+
+        with tempfile.TemporaryDirectory(dir=folder) as td:
+            stage = Path(td) / "task"
+            try:
+                _stage_and_validate_artifacts(draft, stage)
+            except AuthorHold as hold_exc:
+                # 1 bounded self-repair retry for mutant patch mismatch or supplementary test syntax error
+                shutil.rmtree(stage, ignore_errors=True)
+                repair_prompt = json.dumps(
+                    {
+                        "task_mode": task_mode,
+                        "artifact_validation_error": str(hold_exc),
+                        "previous_draft": draft,
+                        "reference_patch": ref_patch[:12000],
+                        "repair_rule": (
+                            "Fix ONLY `mutation` (ensure `before` matches an exact unique substring in the post-reference file, "
+                            "or set `mutation: null` if impossible) or fix syntax in `pytest`, keeping `instruction` unchanged."
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+                rep_turn = llm.structured_turn(
+                    prompt=repair_prompt,
+                    instructions=instructions,
+                    output_schema=schema,
+                    model=config.author_model,
+                    effort=config.reasoning_effort,
+                    timeout_sec=config.llm_timeout_sec,
+                )
+                rep_draft = rep_turn.data
+                if (
+                    not isinstance(rep_draft, dict)
+                    or rep_draft.get("decision") != "draft"
+                    or not str(rep_draft.get("instruction") or "").strip()
+                    or not str(rep_draft.get("counterexample") or "").strip()
+                ):
+                    raise hold_exc
+                recheck_leaks = (
+                    check_rework_drift(
+                        original_checks=list(meta.get("checks") or []),
+                        drop_checks=set(rep_draft.get("drop_checks") or []),
+                        extra_pytest=str(rep_draft.get("pytest") or ""),
+                        new_instruction=str(rep_draft["instruction"]),
+                        reference_patch=ref_patch,
+                        source_meta=meta,
+                        tests_patch=tests_patch,
+                        enable_anti_overhinting=config.enable_anti_overhinting,
+                    )
+                    if is_rework
+                    else check_instruction_leakage(
+                        str(rep_draft["instruction"]),
+                        ref_patch,
+                        task_mode=task_mode,
+                        source_paths=list(meta.get("source_paths") or []),
+                        tests_patch=tests_patch,
+                        runner=runner_name,
+                        enable_anti_overhinting=config.enable_anti_overhinting,
+                    )
+                )
+                if recheck_leaks:
+                    raise hold_exc
+                _stage_and_validate_artifacts(rep_draft, stage)
+                draft = rep_draft
+                record["draft"] = draft
+                record["artifact_repaired"] = True
+                record["artifact_repair_error"] = str(hold_exc)
+
+            atomic_write_json(receipt, record)
             shutil.copyfile(receipt, stage / "author.json")
             stage.rename(dest)
         return dest

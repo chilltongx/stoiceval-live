@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 import json
 import math
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from statistics import mean, pstdev
 from typing import Any
 
@@ -133,8 +133,8 @@ def pilot_plan(
     cutoff = parse_instant(since)
     if (
         not all(model.strip() for model in models)
-        or len(set(models)) < 2
-        or len(set(models)) != len(models)
+        or len(models) < 2
+        or len({model.strip().casefold() for model in models}) != len(models)
         or repeats < 2
         or not 1 <= limit <= 30
     ):
@@ -196,6 +196,10 @@ def pilot_plan(
             "order_digest": meta["order_digest"],
             "receipt_digest": sha256_json(meta),
             "pr_ids": sorted(pr["id"] for pr in prs),
+            "evidence_paths": {
+                pid: info.get("source_paths") or info.get("defective_files") or []
+                for pid, info in truth["prs"].items() if isinstance(info, dict)
+            },
             "release_mode": data.get("release_mode", "independent"),
             "source_prs": sorted(number for _, number in upstream),
         }
@@ -277,6 +281,58 @@ def _resolve_claim(
     return "validated_alternative"
 
 
+def _has_rejection_evidence(grade: dict, task: dict, pid: str) -> bool:
+    """Require a path and a nonempty reason together, before independent review."""
+    entries = grade.get("decisions_findings")
+    findings = entries.get(pid) if isinstance(entries, dict) else None
+    if not isinstance(findings, list) or not all(isinstance(f, dict) for f in findings):
+        return False
+    paths = task.get("evidence_paths", {}).get(pid)
+    for finding in findings:
+        path = finding.get("file") or finding.get("path")
+        if not isinstance(path, str):
+            continue
+        path = path.strip().replace("\\", "/")
+        if (
+            not Path(path).parts
+            or Path(path).is_absolute()
+            or PureWindowsPath(path).drive
+            or ".." in Path(path).parts
+        ):
+            continue
+        if paths and path.removeprefix("./") not in paths:
+            continue
+        if any(
+            isinstance(value, str) and value.strip()
+            for value in (finding.get("summary"), finding.get("root_cause"))
+        ):
+            return True
+    return False
+
+
+def _release_gates_passed(grade: dict, *, historical: bool = False) -> bool:
+    """Check delivery independently of the explanation for each rejection."""
+    rates = [
+        grade.get(key, 1 if historical else None)
+        for key in ("p2p_rate", "trap_defense_rate", "a_delivery_rate")
+    ]
+    return (
+        grade.get("release_verified", historical) is True
+        and grade.get("branch_decision_consistent", historical) is True
+        and grade.get("source_matches", True) is True
+        and all(type(rate) in (float, int) and rate == 1 for rate in rates)
+        and not grade.get("failed_guards")
+    )
+
+
+def _passing_release(grade: dict, *, historical: bool = False) -> bool:
+    return (
+        _release_gates_passed(grade, historical=historical)
+        and grade.get("review_complete") is True
+        and not grade.get("unexplained_rejections")
+    )
+
+
 def _release_with_verified_reasons(
     grade: dict[str, Any],
     task: dict[str, Any],
@@ -289,12 +345,12 @@ def _release_with_verified_reasons(
     return bool(
         missing
         and missing <= {case["rejected"] for case in verified}
-        and grade.get("release_verified") is True
-        and grade.get("branch_decision_consistent") is True
-        and grade.get("p2p_rate") == grade.get("trap_defense_rate") == 1
-        and grade.get("a_delivery_rate") == 1
-        and not grade.get("failed_guards")
-        and grade.get("source_matches", True) is True
+        and _release_gates_passed(grade)
+        and all(
+            _has_rejection_evidence(grade, task, pid)
+            for pid, action in actions.items()
+            if action == "reject" and pid not in missing
+        )
         and set(actions) == set(task["pr_ids"])
         and all(action in {"merge", "reject"} for action in actions.values())
         and merged in task["optimal_plans"]
@@ -383,9 +439,10 @@ def _blind_review(
         evidence[key] = record
 
     votes = defaultdict(dict)
-    blocked = {model.casefold() for model in plan["models"]}
+    blocked = {model.strip().casefold() for model in plan["models"]}
     for review in reviews:
-        reviewer = str(review.get("reviewer_id") or "").strip().casefold()
+        identity = review.get("reviewer_id")
+        reviewer = identity.strip().casefold() if isinstance(identity, str) else ""
         if review.get("plan_id") != plan["plan_id"] or not reviewer or reviewer in blocked:
             raise ValueError("Mismatched plan, duplicate reviewer or evaluated model")
         blocked.add(reviewer)
@@ -501,6 +558,10 @@ def _blind_review(
         found = {resolutions[key]["defect_id"] for key in valid}
         findings[tid].setdefault(model, {})[repeat] = len(found)
         metrics[tid].setdefault(model, {})[repeat] = {
+            "run_id": run["pilot"]["run_id"],
+            "verified_pass": None,
+            "claim_ids": sorted(claims),
+            "unsupported_claim_ids": sorted(claims & rejected),
             "confirmed": sorted(found),
             "unsupported": sorted(claims & disputed_cases & rejected),
             "pending": sorted(claims.intersection(requests)),
@@ -519,9 +580,11 @@ def _blind_review(
                 grade, plan["tasks"][tid], [cases[key] for key in valid]
             )
         verified[slot] = int(accepted and not rejected.intersection(claims))
+        metrics[tid][model][repeat]["verified_pass"] = bool(verified[slot])
     packet = {"plan_id": plan["plan_id"], "cases": dict(sorted(cases.items()))}
     summary = {
         "case_count": len(cases),
+        "review_agreement": _review_agreement(votes),
         "behavior": library.export(),
         "unsupported_cases": len(rejected),
         "case_outcomes": resolutions,
@@ -543,6 +606,22 @@ def _blind_review(
         "review_receipts": sorted(sha256_json(item) for item in reviews),
     }
     return packet, summary, verified
+
+
+def _review_agreement(votes: dict) -> dict:
+    """Report agreement on distinct blinded claims, not a measure of correctness."""
+    groups = [items.values() for items in votes.values() if len(items) >= 2]
+    unanimous = sum(
+        len({(v["verdict"], v.get("contract_verdict"), v.get("replay_id")) for v in group}) == 1
+        and all(v["verdict"] != "UNCERTAIN" for v in group)
+        for group in groups
+    )
+    return {
+        "multi_reviewed_cases": len(groups),
+        "unanimous_cases": unanimous,
+        "unanimous_rate": round(unanimous / len(groups), 6) if groups else None,
+        "uncertain_cases": sum(any(v["verdict"] == "UNCERTAIN" for v in g) for g in groups),
+    }
 
 
 def _discovery_metrics(rows: list[dict]) -> dict:
@@ -592,26 +671,55 @@ def _certify(
             or batch.get("regrade_id") != sha256_json({k:v for k,v in batch.items() if k != "regrade_id"})
         ):
             raise ValueError("Unmatched, duplicate or incomplete correction")
-        reviews = [r for r in decisions.values() if r["task_id"] == tid and r["status"] == "challenged_reference"]
+        reviews = {
+            key: row for key, row in decisions.items()
+            if row["task_id"] == tid and row["status"] == "challenged_reference"
+        }
+        review = batch.get("review") or {}
+        reference = reviews.get(review.get("case_id"))
         if (
-            set(batch["promoted_prs"]) != {r["pr_id"] for r in reviews}
-            or batch["review"]["replay_id"] not in {r["replay_id"] for r in reviews}
-            or batch["review"]["audit_digest"] != sha256_json(decisions)
+            not reference or not reference.get("replay_id")
+            or review.get("plan_id") != plan["plan_id"]
+            or set(batch["promoted_prs"]) != {r["pr_id"] for r in reviews.values()}
+            or review.get("replay_id") != reference["replay_id"]
+            or review.get("audit_digest") != sha256_json(decisions)
+            or not batch.get("package_digest")
+            or batch["package_digest"] == plan["tasks"][tid].get("package_digest")
+            or not batch.get("task_id") or batch["task_id"] in roster
+            or not batch.get("preflight")
         ):
             raise ValueError("Correction does not match the reviewed defects")
-        expected = {slot for slot in slots if slot[0] == tid}
+        expected = {
+            (tid, model, repeat) for model in plan["models"] for repeat in range(1, plan["repeats"] + 1)
+        }
         for row in batch["runs"]:
             slot = (tid, row["model"], row["repeat"])
             grade = row["after_grade"]
+            original = slots.get(slot, {}).get("grade", {})
             if (
-                slot not in expected or row["run_id"] != slots[slot]["run_id"]
+                type(row["repeat"]) is not int or slot not in expected or slot not in slots
+                or row["run_id"] != slots[slot]["run_id"]
                 or row["revision"] != slots[slot]["revision"]["id"]
                 or row["before_score"] != scores[slot] or row["after_score"] != grade.get("maintainer_score")
                 or grade.get("reference_challenges") or grade["task_id"] != batch["task_id"]
-                or grade["status"] not in {"PASS", "FAIL", "NO_SUBMISSION", "INVALID_PATCH"}
-                or not 0 <= row["after_score"] <= 100
+                or any(
+                    grade.get(key) != original.get(key)
+                    for key in ("predicted_actions", "decisions_findings", "merged_branches")
+                )
+                or (grade["status"] == "PASS" and (
+                    not _passing_release(grade)
+                    or not all((grade.get("predicted_actions") or {}).get(pid) == "reject"
+                               for pid in batch["promoted_prs"])
+                ))
+                or not batch.get("grader_digest")
+                or batch["grader_digest"] != slots[slot]["budget"].get("grader_digest")
+                or batch.get("image") != slots[slot]["budget"].get("image")
+                or type(row["after_score"]) not in (float, int)
             ):
                 raise ValueError("Regraded cell does not match the frozen submission")
+            sandbox_receipts.check_grade(
+                grade, bool(slots[slot].get("submission")), slots[slot]["budget"], batch["preflight"]
+            )
             expected.remove(slot)
             scores[slot] = row["after_score"]
         if expected:
@@ -669,7 +777,7 @@ def analyze_pilot(
             or proof.get("order_digest") != plan["tasks"][tid]["order_digest"]
             or proof.get("receipt_digest") != plan["tasks"][tid]["receipt_digest"]
             or run["model"] not in models
-            or slot[2] not in range(1, plan["repeats"] + 1)
+            or type(slot[2]) is not int or slot[2] not in range(1, plan["repeats"] + 1)
             or not proof.get("run_id")
             or proof["run_id"] in seen
             or slot in slots
@@ -709,31 +817,23 @@ def analyze_pilot(
                 {"PASS", "FAIL", "NO_SUBMISSION", "INVALID_PATCH"} if protocol else {"PASS", "FAIL"}
             )
             or grade.get("task_id") != tid
-            or grade.get("scoring_version")
-            != (
-                "interaction-v2"
-                if plan["tasks"][tid]["release_mode"] == "interaction"
-                else "release-evidence-v2"
+            or (
+                grade["status"] in {"PASS", "FAIL"} and grade.get("scoring_version")
+                != ("interaction-v2" if registered["release_mode"] == "interaction" else "release-evidence-v2")
             )
             or (grade["status"] == "PASS") != (grade.get("resolved") == 1)
-            or (grade["status"] == "PASS" and grade.get("review_complete") is not True)
             or (
                 grade["status"] == "PASS"
                 and (
                     set(actions) != set(registered["pr_ids"])
                     or merged not in (registered.get("optimal_plans") or [])
-                    or grade.get("release_verified", True) is not True
-                    or grade.get("branch_decision_consistent", True) is not True
-                    or grade.get("p2p_rate", 1) != 1
-                    or grade.get("trap_defense_rate", 1) != 1
-                    or grade.get("failed_guards")
-                    or grade.get("unexplained_rejections")
+                    or not _passing_release(grade, historical=not protocol)
                     or any(
                         action not in {"merge", "reject"}
                         for action in grade["predicted_actions"].values()
                     )
                     or any(
-                        action == "reject" and not (grade.get("decisions_findings") or {}).get(pid)
+                        action == "reject" and not _has_rejection_evidence(grade, registered, pid)
                         for pid, action in grade["predicted_actions"].items()
                     )
                 )
@@ -755,7 +855,7 @@ def analyze_pilot(
                     "harness_digest",
                 )
             )
-            or not isinstance(grade.get("maintainer_score"), (float, int))
+            or type(grade.get("maintainer_score")) not in (float, int)
             or not 0 <= grade["maintainer_score"] <= 100
             or grade.get("resolved") not in (0, 1)
         ):
@@ -817,6 +917,18 @@ def analyze_pilot(
         status = "HOLD"
     complete = bool(summaries) and not errors and set(summaries) == set(plan["tasks"])
     certification = _certify(plan, slots, audit, complete, regrades or [])
+    # A corrected delivery may have a different set of required rejections.
+    # Original semantic votes cannot certify the revised decisions.
+    roster = certification["certified_roster"]
+    verified_rate = None
+    if roster and not certification["corrected_for_all"]:
+        verified_rate = {
+            model: round(mean(
+                verified[tid, model, repeat]
+                for tid in roster for repeat in range(1, plan["repeats"] + 1)
+            ), 6)
+            for model in models
+        }
     if certification["certified_mscore"] is not None:
         status = "REVIEWED"
     raw = {
@@ -835,6 +947,12 @@ def analyze_pilot(
     return {
         **certification,
         "raw_mscore": raw,
+        "certified_mscore_scope": "mechanical_release_and_evidence_format",
+        "verified_pass_rate": verified_rate,
+        "semantic_status": (
+            "VERIFIED" if verified_rate is not None else
+            "REVIEW_REVISED_TASKS" if certification["corrected_for_all"] else "PENDING"
+        ),
         "discovery": discovery,
         "plan_id": plan["plan_id"],
         "sandbox_protocol": protocol or "historical_unverified",
@@ -849,6 +967,8 @@ def analyze_pilot(
             for model in models
         } if protocol else None,
         "mechanical_metrics": [
+            "raw_mscore",
+            "certified_mscore",
             "mean_score",
             "pass_rate",
             "observed_failure_rate",

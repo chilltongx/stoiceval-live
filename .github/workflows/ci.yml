@@ -23,7 +23,9 @@ jobs:
         run: ruff check src tests examples
       - name: Run unit tests
         run: pytest
+      - name: Run offline Maintainer sample demo
+        run: python examples/demo_maintainer_sample.py
       - name: Run offline end-to-end demo
         run: python examples/demo_offline_pipeline.py
       - name: Run offline multi-agent review demo
-        run: python examples/demo_multi_agent_homework.py
+        run: python examples/demo_multi_agent_review.py

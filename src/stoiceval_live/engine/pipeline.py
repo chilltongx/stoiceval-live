@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
@@ -19,6 +20,7 @@ from stoiceval_live.adapters.solver import SolverAdapter
 from stoiceval_live.author.authoring import AuthorHold, author_task
 from stoiceval_live.config import EngineConfig
 from stoiceval_live.engine.report import render_markdown_report
+from stoiceval_live.memory.authoring_dream import AuthoringDreamKB
 from stoiceval_live.memory.pitfall_memory import PitfallMemoryStore
 from stoiceval_live.package.packager import (
     amend_checks,
@@ -26,6 +28,7 @@ from stoiceval_live.package.packager import (
     unpack_blind_workspace,
 )
 from stoiceval_live.runtime.behavior import BehaviorLibrary
+from stoiceval_live.runtime.coding_controls import control_patches, run_controls, summarize_controls
 from stoiceval_live.runtime.scorer import compute_stratified_score
 from stoiceval_live.runtime.verifier import (
     LocalPytestVerifier,
@@ -76,7 +79,13 @@ def _valid_transitions(evidence: dict[str, Any], checks: list[str], controls: li
         return False
     initial = evidence["baseline"]["check_outcomes"]
     final = evidence["gold"]["check_outcomes"]
+    if not _matching_cases(evidence["baseline"], evidence["gold"], "f2p"):
+        return False
     return all(initial.get(check) == "fail" and final.get(check) == "pass" for check in checks)
+
+
+def _matching_cases(before: dict, after: dict, track: str) -> bool:
+    return before.get("case_digests", {}).get(track) == after.get("case_digests", {}).get(track)
 
 
 def _materialize_pruned_source(
@@ -128,6 +137,7 @@ class LiveEvalPipeline:
         probe_provider: WorkspaceProbeProvider | None = None,
         solvers: list[SolverAdapter] | None = None,
         memory_store: PitfallMemoryStore | None = None,
+        dream_kb: AuthoringDreamKB | None = None,
         coverage_index: CoverageReverseIndex | None = None,
     ) -> None:
         self.config = config
@@ -141,6 +151,9 @@ class LiveEvalPipeline:
         )
         self.solvers = list(solvers or [])
         self.memory_store = memory_store
+        self.dream_kb = dream_kb or (
+            AuthoringDreamKB(Path(config.authoring_kb_dir)) if config.authoring_kb_dir else None
+        )
         if coverage_index is not None:
             self.coverage_index: CoverageReverseIndex | None = coverage_index
         elif config.coverage_index_path:
@@ -165,7 +178,7 @@ class LiveEvalPipeline:
                     for k in ("baseline", "gold", "baseline_p2p", "gold_p2p")
                     if k in cached and isinstance(cached[k], dict)
                 ]
-                if log_keys and all(
+                if len(log_keys) == 4 and cached.get("transition_validation") is True and all(
                     (cache_dir / f"{k}.log").is_file()
                     and sha256_file(cache_dir / f"{k}.log") == cached[k].get("log_sha256")
                     for k in log_keys
@@ -179,6 +192,10 @@ class LiveEvalPipeline:
                     and isinstance(old.get("gold"), dict)
                     and old["baseline"].get("verdict") in {"fail", "pass"}
                     and old["gold"].get("verdict") in {"fail", "pass"}
+                    and not any(
+                        old.get(stage, {}).get("verdict") == "infra_error"
+                        for stage in ("baseline_p2p", "gold_p2p")
+                    )
                 ):
                     raise CalibrationFailure(
                         f"baseline={old['baseline']['summary']}; gold={old['gold']['summary']}",
@@ -249,6 +266,9 @@ class LiveEvalPipeline:
                 if base_p2p.verdict == "infra_error" or gold_p2p.verdict == "infra_error":
                     atomic_write_json(failed_file, evidence)
                     raise RuntimeError(f"P2P environment failure; inspect {failed_file}")
+                if not _matching_cases(evidence["baseline_p2p"], evidence["gold_p2p"], "p2p"):
+                    atomic_write_json(failed_file, evidence)
+                    raise CalibrationFailure("P2P test identities changed", record=str(failed_file))
                 if not kept_p2p or any(
                     row["baseline"] != "fail" or row["gold"] != "fail" for row in pruned_details
                 ):
@@ -267,83 +287,69 @@ class LiveEvalPipeline:
             atomic_write_json(passed_file, evidence)
             return evidence
 
-    def calibrate_task(self, task_dir: Path, version_dir: Path) -> dict[str, Any]:
-        """Run dual-track baseline, gold, optional mutant, and independent Red-Team verification."""
+    def calibrate_task(
+        self, task_dir: Path, version_dir: Path, *, audit_controls: bool = False
+    ) -> dict[str, Any]:
+        """Check baseline, reference, alternative solutions and negative controls before review."""
         cal_file = version_dir / "calibration.json"
         fail_file = version_dir / "failed-calibration.json"
 
         meta = json.loads((task_dir / "source.json").read_text(encoding="utf-8"))
         _all, _f2p, p2p_checks = resolve_scoped_checks(meta, scope="all")
 
-        if not cal_file.exists() or "transition_validation" not in json.loads(cal_file.read_text(encoding="utf-8")):
+        identity_for = getattr(self.verifier, "identity_for", None)
+        verifier_id = identity_for(meta["repo"]) if identity_for else self.verifier.identity
+        binding = task_fingerprint(task_dir, verifier_salt=verifier_id)
+        if not cal_file.exists():
             base_scope = "f2p" if p2p_checks else "all"
+            baseline = self.verifier.grade(
+                task_dir, None, version_dir / "baseline.log", scope=base_scope
+            )
+            gold = self.verifier.grade(
+                task_dir, task_dir / "reference.patch", version_dir / "gold.log", scope="all"
+            )
+            gold_passed = bool(compute_stratified_score(gold, meta).strict_resolve)
             evidence: dict[str, Any] = {
-                "baseline": self.verifier.grade(
-                    task_dir, None, version_dir / "baseline.log", scope=base_scope
-                ).to_dict(),
-                "gold": self.verifier.grade(
-                    task_dir, task_dir / "reference.patch", version_dir / "gold.log", scope="all"
-                ).to_dict(),
+                "control_input": binding,
+                "verifier_identity": verifier_id,
+                "baseline": baseline.to_dict(),
+                "gold": gold.to_dict(),
             }
             if p2p_checks:
                 evidence["baseline_p2p"] = self.verifier.grade(
                     task_dir, None, version_dir / "baseline_p2p.log", scope="p2p"
                 ).to_dict()
 
-            if (task_dir / "mutant.patch").is_file():
-                mut_scope = "f2p" if p2p_checks else "all"
-                mut = self.verifier.grade(
-                    task_dir, task_dir / "mutant.patch", version_dir / "mutant.log", scope=mut_scope
-                ).to_dict()
-                if mut["verdict"] == "pass" and p2p_checks:
-                    mut_p2p = self.verifier.grade(
-                        task_dir, task_dir / "mutant.patch", version_dir / "mutant_p2p.log", scope="p2p"
-                    ).to_dict()
-                    mut["p2p_verdict"] = mut_p2p["verdict"]
-                    if mut_p2p["verdict"] == "fail":
-                        mut["verdict"] = "fail"
-                        mut["caught_by"] = "p2p"
-                elif mut["verdict"] == "fail":
-                    mut_lines = (version_dir / "mutant.log").read_text(
-                        encoding="utf-8", errors="replace"
-                    ).splitlines()
-                    if not any(
-                        ln.startswith(("FAILED ", "SUBFAILED", "FAIL:", "--- FAIL:"))
-                        for ln in mut_lines
-                    ):
-                        mut["verdict"] = "infra_error"
-                mut["patch"] = (task_dir / "mutant.patch").read_text(encoding="utf-8")
-                if (task_dir / "author.json").is_file():
-                    mut["counterexample"] = json.loads(
-                        (task_dir / "author.json").read_text(encoding="utf-8")
-                    )["draft"]["counterexample"]
-                evidence["mutant"] = mut
-
-            evidence["transition_validation"] = _valid_transitions(evidence, _f2p, p2p_checks) and all(
+            evidence["transition_validation"] = _valid_transitions(
+                evidence, _f2p, p2p_checks
+            ) and all(
                 evidence["baseline_p2p"]["check_outcomes"].get(check) == "pass"
                 and evidence["gold"]["check_outcomes"].get(check) == "pass"
                 for check in p2p_checks
             )
-            mutant_bad = "mutant" in evidence and evidence["mutant"]["verdict"] != "fail"
-            if mutant_bad and not self.config.strict_mutant:
-                evidence["mutant"]["advisory_warning"] = True
-            p2p_base_bad = (
-                "baseline_p2p" in evidence and evidence["baseline_p2p"]["verdict"] != "pass"
+            p2p_base_bad = "baseline_p2p" in evidence and (
+                evidence["baseline_p2p"]["verdict"] != "pass"
+                or not _matching_cases(evidence["baseline_p2p"], evidence["gold"], "p2p")
             )
 
-            if (
-                (self.config.strict_mutant and mutant_bad)
-                or evidence["baseline"]["verdict"] != "fail"
-                or evidence["gold"]["verdict"] != "pass"
-                or p2p_base_bad
-                or not evidence["transition_validation"]
-            ):
+            ready = (
+                evidence["baseline"]["verdict"] == "fail"
+                and gold_passed
+                and not p2p_base_bad
+                and evidence["transition_validation"]
+            )
+            if ready or (audit_controls and gold_passed):
+                evidence["controls"] = run_controls(
+                    task_dir, version_dir, self.verifier, meta, expected_cases=gold.case_digests
+                )
+                evidence["control_summary"] = summarize_controls(evidence["controls"])
+            if not ready:
+                if audit_controls and gold_passed:
+                    evidence["diagnostic_only"] = True
                 atomic_write_json(fail_file, evidence)
                 checked_stages = [evidence["baseline"], evidence["gold"]]
                 if "baseline_p2p" in evidence:
                     checked_stages.append(evidence["baseline_p2p"])
-                if self.config.strict_mutant and "mutant" in evidence:
-                    checked_stages.append(evidence["mutant"])
                 if any(s["verdict"] == "infra_error" for s in checked_stages):
                     raise RuntimeError(f"Calibration environment failure; inspect {fail_file}")
                 raise CalibrationFailure(
@@ -352,24 +358,74 @@ class LiveEvalPipeline:
                 )
             library = BehaviorLibrary()
             contract = library.contract(
-                meta["repo"], (task_dir / "instruction.md").read_text(encoding="utf-8"),
+                meta["repo"],
+                (task_dir / "instruction.md").read_text(encoding="utf-8"),
                 meta.get("pr") or meta.get("contract_source") or "task instruction",
             )
             base = meta.get("base_commit") or sha256_file(task_dir / "base.tar.gz")
             library.record(
-                "Feature", contract, base=base, initial=base, final=sha256_file(task_dir / "reference.patch"),
-                checks=_f2p, outcomes=("fail", "pass"), task_id=task_dir.name,
+                "Feature",
+                contract,
+                base=base,
+                initial=base,
+                final=sha256_file(task_dir / "reference.patch"),
+                checks=_f2p,
+                outcomes=("fail", "pass"),
+                task_id=task_dir.name,
             )
             evidence["behavior"] = library.export()
-            atomic_write_json(cal_file, evidence)
-
-        evidence = json.loads(cal_file.read_text(encoding="utf-8"))
-        for name in ("baseline", "gold", "baseline_p2p", "mutant"):
+        else:
+            evidence = json.loads(cal_file.read_text(encoding="utf-8"))
+            if evidence.get("receipt_id") != sha256_json(
+                {k: v for k, v in evidence.items() if k != "receipt_id"}
+            ):
+                raise ValueError("Coding calibration receipt checksum mismatch")
+        controls = evidence.get("controls", {})
+        if (
+            evidence.get("control_input") != binding
+            or evidence.get("transition_validation") is not True
+            or set(controls) != {p.stem for p in control_patches(task_dir)}
+        ):
+            raise ValueError("Stale coding calibration, use a new version directory")
+        for name in ("baseline", "gold", "baseline_p2p"):
             if name not in evidence:
                 continue
             log_file = version_dir / f"{name}.log"
             if sha256_file(log_file) != evidence[name]["log_sha256"]:
                 raise ValueError(f"Calibration log checksum mismatch: {name}")
+
+        for key, row in controls.items():
+            if (
+                row.get("log_sha256")
+                and sha256_file(version_dir / f"{key}.log") != row["log_sha256"]
+            ):
+                raise ValueError(f"Control log checksum mismatch: {key}")
+        errors = evidence["control_summary"]["needs_review"]
+        if any(controls[key]["outcome"] == "infra_error" for key in errors):
+            atomic_write_json(fail_file, evidence)
+            raise RuntimeError(f"Control environment failure; inspect {fail_file}")
+        if errors and (
+            self.config.strict_mutant
+            or any(controls[key]["outcome"] != "survived" for key in errors)
+        ):
+            atomic_write_json(fail_file, evidence)
+            raise CalibrationFailure(
+                f"Failed coding controls: {', '.join(errors)}", record=str(fail_file)
+            )
+        if "mutant" in controls and not cal_file.exists():
+            evidence["mutant"] = {
+                **controls["mutant"],
+                "patch": (task_dir / "mutant.patch").read_text(encoding="utf-8"),
+            }
+            if (task_dir / "author.json").is_file():
+                evidence["mutant"]["counterexample"] = json.loads(
+                    (task_dir / "author.json").read_text(encoding="utf-8")
+                )["draft"]["counterexample"]
+        if errors:
+            evidence.setdefault("mutant", {})["advisory_warning"] = True
+        if not cal_file.exists():
+            evidence["receipt_id"] = sha256_json(evidence)
+            atomic_write_json(cal_file, evidence)
 
         if self.config.enable_redteam and (task_dir / "source.json").is_file():
             rt = redteam_mutant(
@@ -380,7 +436,15 @@ class LiveEvalPipeline:
                 llm=self.llm,
                 verifier=self.verifier,
                 config=self.config,
+                expected_cases=evidence["gold"]["case_digests"],
             )
+            if rt["verdict"] == "infra_error":
+                raise RuntimeError(f"Red-team environment failure; inspect {version_dir / 'redteam.json'}")
+            if rt["verdict"] in {"apply_error", "invalid_control"}:
+                raise CalibrationFailure(
+                    "Red-team control did not produce valid test evidence",
+                    record=str(version_dir / "redteam.json"),
+                )
             evidence["redteam"] = {
                 k: rt[k]
                 for k in (
@@ -407,7 +471,7 @@ class LiveEvalPipeline:
         if not (self.config.enable_pitfall_memory and self.memory_store is not None):
             return
         meta = json.loads((task_dir / "source.json").read_text(encoding="utf-8"))
-        self.memory_store.record_lesson(
+        fact = self.memory_store.record_lesson(
             repo=str(meta.get("repo", "")),
             source_task_id=str(meta.get("id") or task_dir.name),
             source_pr=meta.get("number"),
@@ -416,12 +480,19 @@ class LiveEvalPipeline:
             improvements=improvements,
             kind=kind,
         )
+        if fact is not None and fact.get("hygiene_violations"):
+            # Quarantine facts with case-specific path/PR/symbol leaks so they never pollute active retrieval
+            self.memory_store.rollback_fact(
+                fact["id"],
+                reason="auto_quarantined_hygiene_violation",
+            )
 
     def _run_blind_trial(
         self,
         release_dir: Path,
         solver: SolverAdapter,
         attempt_dir: Path,
+        expected_cases: dict[str, str],
     ) -> dict[str, Any]:
         attempt_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="stoiceval-blind-work-") as td:
@@ -459,11 +530,19 @@ class LiveEvalPipeline:
         graded = self.verifier.grade(
             release_dir, attempt.patch_path, attempt_dir / "grade.log", scope="all"
         )
+        if (graded.case_digests or graded.verdict == "pass") and (
+            graded.verdict != "infra_error" and graded.case_digests != expected_cases
+        ):
+            graded = replace(
+                graded, verdict="infra_error",
+                summary="NOT_EVALUATED: test identities differ from the calibrated reference",
+            )
         release_meta = json.loads((release_dir / "source.json").read_text(encoding="utf-8"))
         strat = compute_stratified_score(graded, release_meta)
+        invalid_measurement = graded.verdict == "pass" and not strat.integrity_passed
         verdict = (
             "infra_error"
-            if graded.verdict == "infra_error"
+            if graded.verdict == "infra_error" or invalid_measurement
             else ("pass" if strat.strict_resolve == 1 else "fail")
         )
         if submitted_digest != sha256_file(attempt.patch_path):
@@ -473,7 +552,8 @@ class LiveEvalPipeline:
             "deadline_delivery": None if verdict == "infra_error" else verdict == "pass" and context["submitted"],
             "model": solver.name,
             "verdict": verdict,
-            "summary": graded.summary,
+            "summary": strat.gate_failed if invalid_measurement else graded.summary,
+            "case_digests": graded.case_digests,
             "strict_resolve": strat.strict_resolve,
             "gated_fix_rate": strat.gated_fix_rate,
             "raw_fix_rate": strat.raw_fix_rate,
@@ -526,6 +606,7 @@ class LiveEvalPipeline:
                 llm=self.llm,
                 config=self.config,
                 memory_store=self.memory_store,
+                dream_kb=self.dream_kb,
             )
             if (current_source / "author.json").is_file():
                 previous_draft = json.loads(
@@ -637,6 +718,7 @@ class LiveEvalPipeline:
                             llm=self.llm,
                             config=self.config,
                             memory_store=self.memory_store,
+                            dream_kb=self.dream_kb,
                             review_feedback={
                                 "round": rework_round + 1,
                                 "findings": last_decision.get("findings", []),
@@ -673,11 +755,12 @@ class LiveEvalPipeline:
                     "version": release_id,
                     "release": str(release_dir),
                     "review": str(last_record_path),
-                    "score_eligible": True,
+                    "control_summary": evidence["control_summary"],
+                    "score_eligible": not evidence["control_summary"]["needs_review"],
                 }
-                if on_approved is not None:
-                    on_approved(approved_record)
                 if prepare_only or not self.solvers:
+                    if on_approved is not None:
+                        on_approved(approved_record)
                     return approved_record
 
                 scores: dict[str, dict[str, Any]] = {}
@@ -689,6 +772,7 @@ class LiveEvalPipeline:
                     cache_id = sha256_json({
                         "release": release_id, "solver": solver_id,
                         "timeout": self.config.trial_timeout_sec, "verifier": verifier_id,
+                        "test_cases": evidence["gold"]["case_digests"],
                     })
                     if res_path.is_file():
                         cached = json.loads(res_path.read_text(encoding="utf-8"))
@@ -699,7 +783,9 @@ class LiveEvalPipeline:
                             scores[solver.name] = cached
                             continue
                     attempt_dir = Path(tempfile.mkdtemp(prefix="attempt-", dir=solver_dir))
-                    trial_res = self._run_blind_trial(release_dir, solver, attempt_dir)
+                    trial_res = self._run_blind_trial(
+                        release_dir, solver, attempt_dir, evidence["gold"]["case_digests"]
+                    )
                     trial_res.update(release=release_id, cache_id=cache_id, verifier_identity=verifier_id)
                     atomic_write_json(attempt_dir / "result.json", trial_res)
                     atomic_write_json(res_path, trial_res)
@@ -717,7 +803,8 @@ class LiveEvalPipeline:
                     "release": str(release_dir),
                     "review": str(last_record_path),
                     "models": scores,
-                    "score_eligible": complete,
+                    "control_summary": evidence["control_summary"],
+                    "score_eligible": complete and approved_record["score_eligible"],
                 }
 
                 if complete and self.config.enable_arbitrator:
@@ -731,7 +818,7 @@ class LiveEvalPipeline:
                     )
                     if arb.get("classification") not in (None, "NONE"):
                         out["arbitration"] = arb
-                        out["score_eligible"] = bool(arb["score_eligible"])
+                        out["score_eligible"] = out["score_eligible"] and bool(arb["score_eligible"])
                         out["score_audit_classification"] = arb["classification"]
                         out["score_audit_record"] = str(arb.get("record_path") or arb_path)
                         out["score_audit_evidence"] = arb["evidence"]
@@ -742,6 +829,40 @@ class LiveEvalPipeline:
                                 improvements=[f"Arbitrator flagged {arb['classification']}"],
                                 kind=f"arbitration_{arb['classification'].lower()}",
                             )
+                            # Closed-loop Gate-4b rework: route JUDGE_BUG / SPEC_AMBIGUITY back to Author
+                            if (
+                                arb.get("classification") in {"JUDGE_BUG", "SPEC_AMBIGUITY"}
+                                and self.config.enable_authoring
+                                and rework_round < self.config.max_author_reworks
+                            ):
+                                current_source = author_task(
+                                    source_dir,
+                                    work_root,
+                                    source_key,
+                                    llm=self.llm,
+                                    config=self.config,
+                                    memory_store=self.memory_store,
+                                    dream_kb=self.dream_kb,
+                                    review_feedback={
+                                        "round": rework_round + 1,
+                                        "source": "post_trial_arbitration",
+                                        "classification": arb["classification"],
+                                        "recommended_action": arb.get("recommended_action"),
+                                        "findings": list(arb.get("evidence") or []),
+                                        "improvements": [
+                                            f"Resolve post-trial {arb['classification']} ({arb.get('recommended_action')})"
+                                        ],
+                                    },
+                                    previous_draft=previous_draft,
+                                )
+                                if (current_source / "author.json").is_file():
+                                    previous_draft = json.loads(
+                                        (current_source / "author.json").read_text(encoding="utf-8")
+                                    ).get("draft")
+                                continue
+
+                if on_approved is not None and out["score_eligible"]:
+                    on_approved(approved_record)
                 return out
 
         raise AuthorHold("Exhausted maximum rework attempts")
@@ -810,6 +931,8 @@ class LiveEvalPipeline:
                             "status": "rejected_gate",
                             "error": str(exc),
                         }
+                        if isinstance(exc, CalibrationFailure) and exc.record:
+                            res["record"] = exc.record
                     except Exception as exc:
                         res = {
                             "id": recipe["id"],

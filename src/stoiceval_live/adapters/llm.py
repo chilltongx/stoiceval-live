@@ -293,24 +293,57 @@ def _safe_resolve_under(root: Path, rel_path: str) -> Path:
     return candidate
 
 
-def _list_repo_files(repo_root: Path, limit: int = 250) -> list[str]:
-    files: list[str] = []
+_DEMOTED_TREE_PREFIXES: tuple[str, ...] = (
+    "docs/",
+    "doc/",
+    "examples/",
+    "benchmarks/",
+    "benchmark/",
+    "scripts/",
+    "assets/",
+)
+
+
+def _list_repo_files(
+    repo_root: Path,
+    limit: int = 250,
+    *,
+    query_hint: str = "",
+    scan_cap: int = 6000,
+) -> list[str]:
+    candidates: list[str] = []
     for path in sorted(repo_root.rglob("*")):
         if not path.is_file():
             continue
         rel = path.relative_to(repo_root).as_posix()
         if any(part.startswith(".") or part == "__pycache__" for part in path.relative_to(repo_root).parts):
             continue
-        files.append(rel)
-        if len(files) >= limit:
+        candidates.append(rel)
+        if len(candidates) >= scan_cap:
             break
-    return files
+    if len(candidates) <= limit and not query_hint:
+        return candidates[:limit]
+
+    hint_tokens = {
+        tok.lower()
+        for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", query_hint or "")
+        if len(tok) >= 3
+    }
+
+    def _rank(rel: str) -> tuple[int, int, str]:
+        low = rel.lower()
+        demoted = 1 if low.startswith(_DEMOTED_TREE_PREFIXES) else 0
+        hits = sum(1 for tok in hint_tokens if tok in low) if hint_tokens else 0
+        return (-hits, demoted, rel)
+
+    ranked = sorted(candidates, key=_rank)
+    return ranked[:limit]
 
 
 def _grep_repo(repo_root: Path, pattern: str, max_hits: int = 40) -> list[str]:
     rx = re.compile(pattern, re.IGNORECASE)
     hits: list[str] = []
-    for rel in _list_repo_files(repo_root, limit=1000):
+    for rel in _list_repo_files(repo_root, limit=1500):
         fp = repo_root / rel
         if fp.stat().st_size > 256_000:
             continue
@@ -324,6 +357,16 @@ def _grep_repo(repo_root: Path, pattern: str, max_hits: int = 40) -> list[str]:
                 if len(hits) >= max_hits:
                     return hits
     return hits
+
+
+def _slice_around_line(content: str, line_no: int, *, radius: int = 35, max_chars: int = 6000) -> str:
+    lines = content.splitlines()
+    if not lines:
+        return ""
+    lo = max(0, line_no - 1 - radius)
+    hi = min(len(lines), line_no + radius)
+    excerpt = f"# lines {lo + 1}-{hi}\n" + "\n".join(lines[lo:hi])
+    return excerpt[:max_chars]
 
 
 class ReadOnlyWorkspaceProbe:
@@ -360,7 +403,7 @@ class ReadOnlyWorkspaceProbe:
         effort: str = "high",
         timeout_sec: int = 300,
     ) -> TurnResult:
-        file_tree = _list_repo_files(repo_root, limit=500)
+        file_tree = _list_repo_files(repo_root, limit=500, query_hint=instruction)
         plan_schema = {
             "type": "object",
             "additionalProperties": False,
@@ -412,7 +455,34 @@ class ReadOnlyWorkspaceProbe:
                 grep_results[str(pat)] = hits
                 inspected_actions.append({"action": "grep", "pattern": str(pat), "hits": len(hits), "exit_code": 0})
             except re.error:
-                inspected_actions.append({"action": "grep", "pattern": str(pat), "exit_code": 1})
+                inspected_actions.append({"action": "grep", "pattern": str(pat), "hits": 0, "exit_code": 1})
+
+        # Multi-hop follow-up: auto-materialize surrounding code windows for top grep hits in unread files
+        if len(files_read) < self.max_files:
+            for hits in grep_results.values():
+                for hit in hits:
+                    if len(files_read) >= self.max_files:
+                        break
+                    parts = hit.split(":", 2)
+                    if len(parts) < 2 or not parts[1].isdigit():
+                        continue
+                    rel_hit, ln_no = parts[0], int(parts[1])
+                    if rel_hit in files_read:
+                        continue
+                    try:
+                        target = _safe_resolve_under(repo_root, rel_hit)
+                        if target.is_file() and target.stat().st_size <= 256_000:
+                            raw_txt = target.read_text(encoding="utf-8", errors="replace")
+                            files_read[rel_hit] = _slice_around_line(
+                                raw_txt,
+                                ln_no,
+                                max_chars=min(self.max_file_chars, 6000),
+                            )
+                            inspected_actions.append(
+                                {"action": "auto_read_grep_hit", "path": rel_hit, "line": ln_no, "exit_code": 0}
+                            )
+                    except (ValueError, OSError):
+                        continue
 
         final_prompt = json.dumps(
             {

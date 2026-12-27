@@ -57,7 +57,7 @@ stoiceval-live sandbox-audit --run-meta "$RUN/run_meta.json" --out "$NEW_AUDIT"
 
 ## 4. 盲测与经验隔离
 
-- L3 正式试点要求新版计划和 Docker 回执。保持既有匿名换序和双人复核流程。批次脚本写入独立的 eval-sandbox-v2 目录，历史尝试另存。汇总使用完整配对的机械结果，缺少裁判分时 AdjScr 为空。外部复核默认关闭。明确启用 `--public-triage` 或 `adjudicate --judge-model` 时，裁判只接收公开 diff 片段和提交理由的指定字段，返回分诊意见。仍须确认项目允许这些公开材料和自由文本交由所选模型处理。
+- Maintainer 正式试点要求新版计划和 Docker 回执。保持既有匿名换序和双人复核流程。批次脚本写入独立的 eval-sandbox-v2 目录，历史尝试另存。汇总使用完整配对的机械结果，缺少裁判分时 AdjScr 为空。外部复核默认关闭。明确启用 `--public-triage` 或 `adjudicate --judge-model` 时，裁判只接收公开 diff 片段和提交理由的指定字段，返回分诊意见。仍须确认项目允许这些公开材料和自由文本交由所选模型处理。
 - Review 默认不注入经验。显式传入 `--memory-dir` 后，批次开始前冻结选择，排除本批的题和 PR，核对来源、记录与提升时间，仅发送固定通用模板。结果单列，不能与无记忆组混为正式盲测成绩。
 - Dream 求解器默认无记忆。启用时只接收显式指定的 solver 快照。Live 模式要求已核实的来源时间、轨迹结束时间和经验创建时间在切分点前，另记快照冻结时间。历史按合并日期复盘显式指定 `source_replay`，不能解释为 Live 成绩。原文引证、留出名单、管理记录和归档自带的 search.py 不进入工作区。
 - 旧版 Coding 的 macOS 试验先复验参考补丁。可以写入 .stoic-submit 请求提前封存，超时后不再收集工作区补丁。常规退出照常收集最终源码。

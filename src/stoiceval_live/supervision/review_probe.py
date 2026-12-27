@@ -25,9 +25,9 @@ from stoiceval_live.utils import atomic_write_json
 
 PROBE_PROMPT_SUFFIX = (
     "\n\nBug-hunt mode: this PR was approved by maintainers, but approval is not proof. "
-    "Report a defect ONLY if you can write a `poc_patch` + `poc_test_cmd` where the test PASSES on `repo/` alone "
+    "Report a defect ONLY if you can supply a standalone `poc_file` or a strict `poc_patch` + `poc_test_cmd` where the test PASSES on `repo/` alone "
     "and FAILS once `pr.patch` is applied, with an assertion failure (not an import/collection error). "
-    "Otherwise return `merge_ready` with empty `issues`, empty `poc_patch` and empty `poc_test_cmd`."
+    "Otherwise return `merge_ready` with empty `issues`, null `poc_file`, empty `poc_patch` and empty `poc_test_cmd`."
 )
 
 

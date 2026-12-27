@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 
 from stoiceval_live.runtime.offline import OfflineLimits, pin_image, run_offline
 from stoiceval_live.runtime.runners import get_runner
-from stoiceval_live.utils import run_pgroup, sha256_file, unpack_blind_workspace
+from stoiceval_live.utils import run_pgroup, sha256_file, sha256_json, unpack_blind_workspace
 
 
 @dataclass
@@ -35,6 +35,7 @@ class GradeResult:
     f2p_failed: int = 0
     p2p_passed: int = 0
     p2p_failed: int = 0
+    case_digests: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -51,6 +52,7 @@ class GradeResult:
             "f2p_failed": self.f2p_failed,
             "p2p_passed": self.p2p_passed,
             "p2p_failed": self.p2p_failed,
+            "case_digests": dict(self.case_digests),
         }
 
 
@@ -74,7 +76,7 @@ def resolve_scoped_checks(
     meta: dict[str, Any], scope: str = "all"
 ) -> tuple[list[str], list[str], list[str]]:
     """Return `(active_checks, f2p_checks, p2p_checks)` for a grading scope."""
-    f2p = list(dict.fromkeys(meta.get("f2p_checks") or meta.get("checks") or []))
+    f2p = list(dict.fromkeys(meta.get("f2p_checks", meta.get("checks")) or []))
     f2p_set = set(f2p)
     p2p = [c for c in dict.fromkeys(meta.get("p2p_checks") or []) if c not in f2p_set]
     if scope == "f2p":
@@ -93,18 +95,19 @@ def _build_apply_patch_cmd(
     globs = list(meta.get("source_globs") or [])
     if not globs:
         globs = [str(meta.get("source_glob", "**"))]
-    cmd = ["git", "apply"]
+    cmd = ["git", "apply", "--numstat", "--apply"]
     if ignore_whitespace:
         cmd.append("--ignore-whitespace")
-    for glob in globs:
-        if glob:
-            cmd.append(f"--include={glob}")
+    # git apply uses the first matching pattern. Protect test files even for "**".
     for excl in meta.get("excluded_source_globs") or ():
         if excl:
             cmd.append(f"--exclude={excl}")
     for test_path in meta.get("test_paths") or ():
         if test_path:
             cmd.append(f"--exclude={test_path}")
+    for glob in globs:
+        if glob:
+            cmd.append(f"--include={glob}")
     cmd.append(str(candidate_patch.resolve()))
     return cmd
 
@@ -130,6 +133,8 @@ def _apply_candidate_patch(
             text=True,
             check=False,
         )
+    if applied.returncode == 0 and not applied.stdout.strip():
+        return subprocess.CompletedProcess(applied.args, 1, "", "No applicable source changes")
     return applied
 
 
@@ -186,9 +191,9 @@ def match_junit_cases(
             for node in cases:
                 name = node.get("name") or ""
                 cn = node.get("classname") or ""
-                if file_part and cn and not cn.endswith(file_part):
+                if file_part and cn != file_part and not cn.endswith("/" + file_part):
                     continue
-                if name == title or name.endswith(" > " + title) or title in name:
+                if name == title or name.endswith(" > " + title):
                     matched_v.append(node)
             return matched_v
         return [
@@ -241,6 +246,7 @@ def analyze_junit_checks(
     checks: list[str],
     *,
     runner: str = "pytest",
+    identities: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Classify each requested check selector from a JUnit XML report."""
     if not report_path.exists():
@@ -252,6 +258,11 @@ def analyze_junit_checks(
     outcomes: dict[str, str] = {}
     for chk in checks:
         matched = match_junit_cases(chk, cases, runner=runner)
+        if identities is not None and matched:
+            identities[chk] = sha256_json(sorted(
+                (c.get("classname", ""), c.get("name", ""), c.find("skipped") is not None)
+                for c in matched
+            ))
         if not matched:
             outcomes[chk] = "missing"
         elif any(c.find("error") is not None for c in matched):
@@ -263,6 +274,14 @@ def analyze_junit_checks(
         else:
             outcomes[chk] = "pass"
     return outcomes
+
+
+def _track_digests(identities: dict[str, str], f2p: list[str], p2p: list[str]) -> dict[str, str]:
+    return {
+        name: sha256_json({key: identities[key] for key in checks})
+        for name, checks in (("f2p", f2p), ("p2p", p2p))
+        if checks and all(key in identities for key in checks)
+    }
 
 
 def _summarize_track_counts(
@@ -335,23 +354,29 @@ def evaluate_junit_report(
     executed = [
         c for c in cases if c.find("error") is None and c.find("skipped") is None
     ]
-    if not executed or errored:
-        return 2, "NOT_EVALUATED: empty, errored, or all-skipped checks"
+    if errored:
+        message = errored[0].find("error").get("message", "").splitlines()
+        reason = message[0][:240] if message else "no message"
+        return 2, f"NOT_EVALUATED: {len(errored)} JUnit errors, first: {reason}"
+    if not executed:
+        return 2, "NOT_EVALUATED: empty or all-skipped checks"
     checks_to_verify = (
         requested_checks if requested_checks is not None else list(meta.get("checks", ()))
     )
     runner = str(meta.get("runner") or "pytest")
-    if pytest_returncode == 0 and not meta.get("allow_partial_skips"):
-        skipped_checks = []
-        for check in checks_to_verify:
-            matched = match_junit_cases(check, cases, runner=runner)
-            if matched and all(c.find("skipped") is not None for c in matched):
-                skipped_checks.append(check)
-        if skipped_checks:
-            return (
-                2,
-                "NOT_EVALUATED: skipped requested checks: " + ", ".join(skipped_checks),
-            )
+    failures = {case for case in executed if case.find("failure") is not None}
+    if bool(failures) != bool(pytest_returncode):
+        return 2, "NOT_EVALUATED: runner exit code disagrees with JUnit failures"
+    for check in checks_to_verify:
+        matched = match_junit_cases(check, cases, runner=runner)
+        if not matched:
+            return 2, f"NOT_EVALUATED: missing requested check: {check}"
+        skipped = sum(c.find("skipped") is not None for c in matched)
+        if skipped and (skipped == len(matched) or not meta.get("allow_partial_skips")):
+            return 2, f"NOT_EVALUATED: skipped requested check: {check}"
+        failures.difference_update(matched)
+    if checks_to_verify and failures:
+        return 2, "NOT_EVALUATED: failure outside requested checks"
     return pytest_returncode, ("PASS" if pytest_returncode == 0 else "FAIL")
 
 
@@ -361,6 +386,13 @@ def _extract_target_failures(log_text: str) -> list[str]:
         for line in log_text.splitlines()
         if line.startswith(("FAILED ", "SUBFAILED", "FAIL:", "INVALID_PATCH", "--- FAIL:"))
     ][:25]
+
+
+def _grading_identity() -> str:
+    return sha256_json({
+        name: sha256_file(Path(__file__).with_name(name))
+        for name in ("verifier.py", "scorer.py", "coding_controls.py", "runners.py")
+    })[:16]
 
 
 class LocalPytestVerifier:
@@ -383,7 +415,8 @@ class LocalPytestVerifier:
 
     @property
     def identity(self) -> str:
-        return f"local-runner-v2:{sha256_file(Path(__file__))[:16]}"
+        executables = sha256_json([self.default_python, self.python_by_repo, self.executable_by_repo])
+        return f"local-runner-v3:{_grading_identity()}:{executables[:16]}"
 
     def _executable_for(self, repo: str, runner_name: str) -> str | None:
         norm = repo.lower()
@@ -419,9 +452,9 @@ class LocalPytestVerifier:
         outcomes: dict[str, str] = {}
 
         if not active_checks:
-            logs.append(f"PASS (no checks in scope={scope})")
+            logs.append(f"NOT_EVALUATED: no checks in scope={scope}")
             return self._finalize(
-                log_path, logs, 0, "PASS", started, scope=scope, outcomes={}, f2p=f2p_checks, p2p=p2p_checks
+                log_path, logs, 2, logs[0], started, scope=scope, outcomes={}, f2p=f2p_checks, p2p=p2p_checks
             )
 
         with tempfile.TemporaryDirectory(prefix="stoiceval-grade-") as scratch:
@@ -571,6 +604,7 @@ class LocalPytestVerifier:
 
             report = scratch_path / "result.xml"
             runner_out = scratch_path / "runner.out"
+            identities: dict[str, str] = {}
             cmd = adapter.build_command(
                 active_checks,
                 report_path=report,
@@ -590,7 +624,9 @@ class LocalPytestVerifier:
                     )
                 runner_text = runner_out.read_text(encoding="utf-8", errors="replace")
                 logs.append(runner_text)
-                outcomes = analyze_junit_checks(report, active_checks, runner=runner_name)
+                outcomes = analyze_junit_checks(
+                    report, active_checks, runner=runner_name, identities=identities
+                )
                 rc, summary = evaluate_junit_report(
                     report,
                     int(proc.returncode or 0),
@@ -622,6 +658,7 @@ class LocalPytestVerifier:
             outcomes=outcomes,
             f2p=f2p_checks,
             p2p=p2p_checks,
+            identities=identities,
         )
 
     def _probe_export(
@@ -702,6 +739,7 @@ class LocalPytestVerifier:
         outcomes: dict[str, str],
         f2p: list[str],
         p2p: list[str],
+        identities: dict[str, str] | None = None,
     ) -> GradeResult:
         text = "\n".join(part for part in logs if part).rstrip() + "\n"
         log_path.write_text(text, encoding="utf-8")
@@ -721,6 +759,7 @@ class LocalPytestVerifier:
             f2p_failed=f2p_f,
             p2p_passed=p2p_p,
             p2p_failed=p2p_f,
+            case_digests=_track_digests(identities or {}, f2p, p2p),
         )
 
 
@@ -742,7 +781,7 @@ class DockerPytestVerifier:
     @property
     def identity(self) -> str:
         runtime = sha256_file(Path(__file__).with_name("offline.py"))
-        return f"docker-runner-v3:{sha256_file(Path(__file__))[:16]}:{runtime[:16]}:{self.limits}"
+        return f"docker-runner-v4:{_grading_identity()}:{runtime[:16]}:{self.limits}"
 
     def image_for(self, repo: str) -> str:
         ref = self.image_by_repo.get(repo.lower(), self.default_image)
@@ -775,11 +814,12 @@ class DockerPytestVerifier:
         outcomes: dict[str, str] = {}
 
         if not active_checks:
-            log_path.write_text(f"PASS (no checks in scope={scope})\n", encoding="utf-8")
+            summary = f"NOT_EVALUATED: no checks in scope={scope}"
+            log_path.write_text(summary + "\n", encoding="utf-8")
             return GradeResult(
-                verdict="pass",
-                summary="PASS",
-                exit_code=0,
+                verdict="infra_error",
+                summary=summary,
+                exit_code=2,
                 seconds=round(time.monotonic() - started, 2),
                 log_path=str(log_path),
                 log_sha256=sha256_file(log_path),
@@ -856,6 +896,7 @@ class DockerPytestVerifier:
 
             out_file = scratch_path / "docker.log"
             reports = scratch_path / "reports"
+            identities: dict[str, str] = {}
             try:
                 with out_file.open("w", encoding="utf-8") as handle:
                     returncode = run_offline(
@@ -864,17 +905,15 @@ class DockerPytestVerifier:
                     )
                 raw_log = out_file.read_text(encoding="utf-8", errors="replace")
                 report_xml = reports / "result.xml"
-                outcomes = analyze_junit_checks(report_xml, active_checks, runner=runner_name)
+                outcomes = analyze_junit_checks(
+                    report_xml, active_checks, runner=runner_name, identities=identities
+                )
                 rc, summary = evaluate_junit_report(
                     report_xml,
                     returncode,
                     meta,
                     requested_checks=active_checks,
                 )
-                if any(outcomes.get(c) in (None, "missing", "error") for c in active_checks):
-                    rc, summary = 2, "NOT_EVALUATED: missing or errored requested checks"
-                elif not meta.get("allow_partial_skips") and "skip" in outcomes.values():
-                    rc, summary = 2, "NOT_EVALUATED: skipped requested checks"
             except subprocess.TimeoutExpired:
                 raw_log = out_file.read_text(encoding="utf-8", errors="replace") if out_file.exists() else ""
                 rc, summary = 2, "NOT_EVALUATED: docker verifier timeout"
@@ -897,6 +936,7 @@ class DockerPytestVerifier:
             f2p_failed=f2p_f,
             p2p_passed=p2p_p,
             p2p_failed=p2p_f,
+            case_digests=_track_digests(identities, f2p_checks, p2p_checks),
         )
 
 

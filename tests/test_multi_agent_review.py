@@ -1064,3 +1064,264 @@ def test_cli_parses_multi_agent_flags() -> None:
     assert ns_eval.mode == "multi-agent"
     assert ns_eval.review_depth == "deep"
     assert ns_eval.lang == "zh"
+
+
+def test_bilingual_zh_dedup_tiebreaker_caller_context_and_closed_loop_rework(tmp_path: Path) -> None:
+    from stoiceval_live.author.authoring import author_task
+    from stoiceval_live.engine.review_pipeline import _read_blind_tar_context
+    from stoiceval_live.memory.pitfall_memory import PitfallMemoryStore
+
+    # 1. Bilingual Chinese deduplication: unrelated Chinese findings must NOT merge; duplicates DO merge & keep perspectives
+    zh_raw = [
+        {
+            "id": "z1",
+            "lens": "correctness",
+            "severity": "blocking",
+            "category": "correctness",
+            "path": "src/core.py",
+            "line": 10,
+            "summary": "缺少空列表边界长度检查导致越界崩溃",
+            "evidence": "当输入为空切片时首元素访问直接抛异常",
+            "suggested_action": "补充空列表前置判空",
+        },
+        {
+            "id": "z2",
+            "lens": "security",
+            "severity": "blocking",
+            "category": "correctness",
+            "path": "src/core.py",
+            "line": 12,
+            "summary": "并发写锁未释放存在死锁泄漏隐患",
+            "evidence": "异常分支跳过了互斥锁释放逻辑",
+            "suggested_action": "使用上下文管理器释放锁",
+        },
+        {
+            "id": "z3",
+            "lens": "regression",
+            "severity": "blocking",
+            "category": "correctness",
+            "path": "src/core.py",
+            "line": 11,
+            "summary": "缺少空列表边界长度检查导致越界异常崩溃",
+            "evidence": "输入为空切片时首元素访问触发越界错误",
+            "suggested_action": "判空返回默认值",
+        },
+    ]
+    zh_dedup = deduplicate_findings(zh_raw)
+    assert len(zh_dedup) == 2
+    assert zh_dedup[0]["corroborated_by"] == ["correctness", "regression"]
+    assert len(zh_dedup[0]["perspectives"]) == 2
+
+    # 2. Headless 1:1 split vote automatically invokes Tie-Breaker Voter (`voter_index == 2`)
+    seen_voter_instructions: list[str] = []
+
+    def tb_handler(prompt: str, inst: str, schema: dict[str, Any], _model: str) -> dict[str, Any]:
+        payload = json.loads(prompt)
+        req = set(schema.get("required") or [])
+        if req == set(FINDER_SCHEMA["required"]):
+            if payload["lens"] == "l1":
+                return {
+                    "lens": "l1",
+                    "no_issues": False,
+                    "findings": [
+                        {
+                            "id": "f1",
+                            "severity": "blocking",
+                            "category": "correctness",
+                            "path": "src/core.py",
+                            "line": 5,
+                            "summary": "Division by zero on empty batch",
+                            "evidence": "total / len(batch)",
+                            "suggested_action": "Guard empty batch",
+                        }
+                    ],
+                }
+            return {"lens": payload["lens"], "no_issues": True, "findings": []}
+        seen_voter_instructions.append(inst)
+        v_idx = int(payload["voter_index"])
+        verdict = "reject" if v_idx == 0 else "confirm"
+        adj = "nit" if v_idx == 0 else "blocking"
+        return {
+            "votes": [
+                {
+                    "finding_id": payload["candidate_findings"][0]["id"],
+                    "verdict": verdict,
+                    "adjusted_severity": adj,
+                    "reason": f"v{v_idx}:{verdict}",
+                }
+            ]
+        }
+
+    tb_panel = run_multi_agent_review_panel(
+        payload={"ctx": "demo"},
+        lenses=[FinderLens(name="l1", instructions="i1"), FinderLens(name="l2", instructions="i2")],
+        voter_instructions="Base voter rule.",
+        llm=CallableLLMProvider(tb_handler),
+        default_model="m1",
+        tier="deep",
+        voter_count=2,
+        max_workers=1,
+        enable_tiebreaker=True,
+    )
+    assert len(tb_panel.voters_run) == 3
+    assert tb_panel.voters_run[2]["tiebreaker"] is True
+    assert len(tb_panel.confirmed_blocking) == 1
+    assert any("Tie-Breaker" in s for s in seen_voter_instructions)
+
+    # 3. Untouched caller context enrichment in `_read_blind_tar_context`
+    repo = tmp_path / "caller_repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "core.py").write_text("def compute_discount(x: int) -> int:\n    return x - 1\n", encoding="utf-8")
+    (repo / "src" / "checkout.py").write_text(
+        "from .core import compute_discount\n\ndef bill(total: int) -> int:\n    return compute_discount(total)\n",
+        encoding="utf-8",
+    )
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "dev@example.com")
+    _git(repo, "config", "user.name", "Dev")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    b_sha = _git(repo, "rev-parse", "HEAD")
+    (repo / "src" / "core.py").write_text("def compute_discount(x: int) -> tuple[int, int]:\n    return (x - 1, 0)\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "pr")
+    h_sha = _git(repo, "rev-parse", "HEAD")
+    caller_pkg = build_review_package(
+        ReviewSnapshotCandidate(
+            repo="acme/shop",
+            pr_number=88,
+            label="request_changes",
+            base_sha=b_sha,
+            head_sha=h_sha,
+            snapshot_ts="2026-01-02T00:00:00Z",
+            title="Change discount return shape",
+            body="Returns tuple",
+            changed_files=["src/core.py"],
+            anchors=[ReviewAnchor(path="src/core.py", line=1, summary="breaks checkout caller")],
+        ),
+        repo,
+        tmp_path / "caller_pkg",
+    )
+    _, snippets = _read_blind_tar_context(
+        caller_pkg / "blind" / "base.tar.gz",
+        ["src/core.py"],
+        pr_patch=(caller_pkg / "blind" / "pr.patch").read_text(encoding="utf-8"),
+    )
+    assert "src/core.py" in snippets
+    assert "caller:src/checkout.py" in snippets
+    assert "compute_discount(total)" in snippets["caller:src/checkout.py"]
+
+    # 4. Skeptic `"uncertain"` must NOT pollute PitfallMemoryStore with fabricated `"label-from-nit"`
+    mem = PitfallMemoryStore(tmp_path / "skeptic_mem")
+    clean_pkg = _make_pr_review_pkg(tmp_path, name="sk_unc", pr_number=777, label="merge_ready")
+
+    def sk_handler(_p: str, _i: str, _s: dict[str, Any], m: str) -> dict[str, Any]:
+        if m == "sk-model":
+            return {"decision": "uncertain", "reason": "Insufficient context to rule out edge case"}
+        return {"decision": "accept", "findings": ["Looks ok"], "improvements": [], "revised_instruction": None}
+
+    sk_rec = supervise_review_package(
+        clean_pkg,
+        llm=CallableLLMProvider(sk_handler),
+        model="cur-model",
+        skeptic_model="sk-model",
+        memory=mem,
+    )
+    assert sk_rec["decision"] == "reject"
+    assert mem.load_snapshot()["facts"] == {}
+
+    # 5. `author_task` mutant-mismatch self-repair & Gate-4b `SPEC_AMBIGUITY` closed-loop rework
+    t_pkg = _make_task_pkg(tmp_path / "rework_loop", name="calc-loop")
+    call_state = {"author": 0, "arb": 0}
+
+    def loop_handler(prompt: str, _inst: str, schema: dict[str, Any], _model: str) -> dict[str, Any]:
+        req = set(schema.get("required") or [])
+        if "drop_checks" in req:
+            # Rework round triggered by post-trial SPEC_AMBIGUITY arbitration!
+            payload = json.loads(prompt)
+            assert payload["review_feedback"]["source"] == "post_trial_arbitration"
+            return {
+                "decision": "draft",
+                "instruction": "Clamp `calc.clamp_rate` at `max_rate` and raise `ValueError` on `NaN`.",
+                "counterexample": "Omits NaN ValueError",
+                "mutation": None,
+                "pytest": "",
+                "drop_checks": [],
+                "drop_required_modules": False,
+            }
+        if req == {"decision", "instruction", "counterexample", "mutation", "pytest"}:
+            call_state["author"] += 1
+            if call_state["author"] == 1:
+                # Bad `mutation.before` on 1st attempt -> triggers self-repair retry without poisoning cache!
+                return {
+                    "decision": "draft",
+                    "instruction": "Clamp `calc.clamp_rate` at `max_rate`.",
+                    "counterexample": "Omits NaN check",
+                    "mutation": {"path": "src/calc/__init__.py", "before": "NONEXISTENT_SNIPPET", "after": "pass"},
+                    "pytest": "",
+                }
+            return {
+                "decision": "draft",
+                "instruction": "Clamp `calc.clamp_rate` at `max_rate`.",
+                "counterexample": "Omits NaN check",
+                "mutation": None,
+                "pytest": "",
+            }
+        if req == {"decision", "findings", "improvements", "revised_instruction"}:
+            return {"decision": "accept", "findings": ["Ok"], "improvements": [], "revised_instruction": None}
+        if req == {"classification", "score_eligible", "evidence", "recommended_action"}:
+            call_state["arb"] += 1
+            if call_state["arb"] == 1:
+                return {
+                    "classification": "SPEC_AMBIGUITY",
+                    "score_eligible": False,
+                    "evidence": ["Spec omitted NaN ValueError requirement"],
+                    "recommended_action": "rework_spec",
+                }
+            return {
+                "classification": "MODEL_FAILURE",
+                "score_eligible": True,
+                "evidence": ["Spec now states NaN ValueError clearly"],
+                "recommended_action": "freeze",
+            }
+        raise AssertionError(f"Unexpected schema: {req}")
+
+    def spec_aware_solver(workspace: Path, _attempt: Path) -> None:
+        spec_txt = (workspace / "TASK.md").read_text(encoding="utf-8")
+        if "NaN" in spec_txt:
+            code = (
+                "import math\n"
+                "def clamp_rate(value: float, max_rate: float = 10.0) -> float:\n"
+                "    if math.isnan(value):\n        raise ValueError('NaN')\n"
+                "    return 0.0 if value < 0 else min(value, max_rate)\n"
+            )
+        else:
+            code = (
+                "def clamp_rate(value: float, max_rate: float = 10.0) -> float:\n"
+                "    return 0.0 if value < 0 else min(value, max_rate)\n"
+            )
+        (workspace / "src" / "calc" / "__init__.py").write_text(code, encoding="utf-8")
+
+    approved_callbacks: list[dict[str, Any]] = []
+    loop_pipe = LiveEvalPipeline(
+        config=EngineConfig(
+            enable_blind_probe=False,
+            enable_redteam=False,
+            strict_mutant=False,
+            max_author_reworks=1,
+        ),
+        llm=CallableLLMProvider(loop_handler),
+        verifier=LocalPytestVerifier(),
+        solvers=[FunctionSolverAdapter("s-spec", spec_aware_solver)],
+    )
+    out_loop = loop_pipe.process_task(
+        t_pkg,
+        tmp_path / "loop_work",
+        on_approved=approved_callbacks.append,
+    )
+    assert call_state["author"] == 2  # initial draft + 1 artifact self-repair
+    assert call_state["arb"] == 1     # round 0 triggered SPEC_AMBIGUITY -> reworked -> round 1 solver passed!
+    assert out_loop["score_eligible"] is True
+    assert out_loop["models"]["s-spec"]["verdict"] == "pass"
+    assert len(approved_callbacks) == 1  # fired ONLY after rework succeeded, not prematurely on round 0!
+    _ = author_task

@@ -31,6 +31,7 @@ from stoiceval_live.supervision.multi_agent import (
     structured_turn_with_retry,
     sum_usage,
 )
+from stoiceval_live.supervision.protocol import MessageBus, summarize_trace
 from stoiceval_live.utils import atomic_write_json, sha256_file, sha256_json
 
 TASK_FILES = ("instruction.md", "source.json", "tests.patch", "reference.patch")
@@ -781,6 +782,7 @@ def redteam_mutant(
     llm: StructuredLLMProvider,
     verifier: VerifierBackend,
     config: EngineConfig,
+    expected_cases: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run independent Red-Team verifier (no reference.patch) with fast F2P -> P2P checking."""
     instruction = (task_dir / "instruction.md").read_text(encoding="utf-8")
@@ -799,6 +801,9 @@ def redteam_mutant(
                 "f2p_checks": f2p_checks,
                 "p2p_checks": p2p_checks,
                 "base_sha256": sha256_file(base_archive) if base_archive.is_file() else None,
+                "source_sha256": sha256_file(task_dir / "source.json"),
+                "verifier": verifier.identity,
+                "expected_cases": expected_cases,
                 "model": config.redteam_model,
                 "effort": config.reasoning_effort,
                 "instructions": sys_instructions,
@@ -809,12 +814,19 @@ def redteam_mutant(
         ).encode("utf-8")
     ).hexdigest()
 
+    p2p_log = log_path.with_name(log_path.stem + "-p2p" + log_path.suffix)
     if destination.is_file():
         cached = json.loads(destination.read_text(encoding="utf-8"))
         if (
             cached.get("input_sha256") == input_hash
-            and cached.get("verdict") not in {"infra_error", "apply_error"}
+            and cached.get("verdict") in {"pass", "fail", "skipped"}
             and not cached.get("retryable")
+            and all(
+                path.is_file() and sha256_file(path) == cached[key]
+                for key, path in (
+                    ("patch_sha256", patch_path), ("log_sha256", log_path), ("p2p_log_sha256", p2p_log)
+                ) if key in cached
+            )
         ):
             return cached
 
@@ -867,43 +879,44 @@ def redteam_mutant(
         "usage": turn.usage,
         **turn.metadata,
     }
-    if proposal["strategy"] != "none" and proposal["edits"]:
+    if proposal["strategy"] != "none":
         try:
             built = _build_redteam_patch(task_dir, proposal["edits"], patch_path)
-            if built:
-                # Fast-path F2P first; if cheat slips past F2P, verify whether P2P catches it
-                first_scope = "f2p" if p2p_checks else "all"
-                graded = verifier.grade(task_dir, patch_path, log_path, scope=first_scope)
-                result["verdict"] = graded.verdict
-                result["log_sha256"] = graded.log_sha256
-                result["patch_sha256"] = sha256_file(patch_path)
+            if not built:
+                raise ValueError("Empty red-team control")
+            result["patch_sha256"] = sha256_file(patch_path)
+            stages = [("f2p", f2p_checks, log_path)]
+            if p2p_checks:
+                stages.append(("p2p", p2p_checks, p2p_log))
+            for scope, checks, log in stages:
+                graded = verifier.grade(task_dir, patch_path, log, scope=scope)
+                result["p2p_log_sha256" if scope == "p2p" else "log_sha256"] = graded.log_sha256
+                if scope == "p2p":
+                    result["p2p_verdict"] = graded.verdict
+                if graded.verdict == "infra_error":
+                    result["verdict"] = "infra_error"
+                    break
+                outcomes = [graded.check_outcomes.get(check) for check in checks]
+                if (
+                    not outcomes or any(outcome not in {"pass", "fail"} for outcome in outcomes)
+                    or graded.verdict != ("fail" if "fail" in outcomes else "pass")
+                    or graded.exit_code != int("fail" in outcomes)
+                    or (expected_cases and graded.case_digests.get(scope) != expected_cases.get(scope))
+                ):
+                    result["verdict"] = "invalid_control"
+                    break
                 if graded.verdict == "fail":
-                    result["weak_verifier"] = False
-                    result["caught_by"] = first_scope
-                elif graded.verdict == "pass" and p2p_checks:
-                    p2p_log = log_path.with_name(log_path.stem + "-p2p" + log_path.suffix)
-                    graded_p2p = verifier.grade(task_dir, patch_path, p2p_log, scope="p2p")
-                    result["p2p_verdict"] = graded_p2p.verdict
-                    result["p2p_log_sha256"] = graded_p2p.log_sha256
-                    if graded_p2p.verdict == "fail":
-                        result["verdict"] = "fail"
-                        result["weak_verifier"] = False
-                        result["caught_by"] = "p2p"
-                    elif graded_p2p.verdict == "pass":
-                        result["weak_verifier"] = True
-                    else:
-                        result["verdict"] = "infra_error"
-                        result["weak_verifier"] = False
-                else:
-                    result["weak_verifier"] = graded.verdict == "pass"
+                    result.update(verdict="fail", caught_by=scope)
+                    break
+            else:
+                result.update(verdict="pass", weak_verifier=True)
         except Exception as exc:
             result["verdict"] = "apply_error"
             result["apply_error"] = str(exc)
             result["retryable"] = True
 
-    if result["verdict"] == "infra_error":
+    if result["verdict"] in {"infra_error", "invalid_control"}:
         result["retryable"] = True
-        return result
 
     atomic_write_json(destination, result)
     return result
@@ -1259,6 +1272,10 @@ def review_task(
             task_mode=task_mode,
             review_guidelines=guidelines,
         )
+        bus = MessageBus(
+            trace_id=str(meta.get("id") or task_dir.name),
+            enforce_blind_isolation=False,
+        )
         panel = run_multi_agent_review_panel(
             payload=base_payload,
             lenses=lenses,
@@ -1274,8 +1291,13 @@ def review_task(
             max_workers=config.review_max_workers,
             max_nits=max_nits,
             timeout_sec=config.llm_timeout_sec,
+            message_bus=bus,
+            enable_tiebreaker=True,
         )
-        multi_agent_trace = panel.to_dict()
+        multi_agent_trace = {
+            **panel.to_dict(),
+            "protocol": summarize_trace(bus.messages),
+        }
         weak_verifier = bool(
             isinstance(evidence.get("redteam"), dict)
             and evidence["redteam"].get("weak_verifier")

@@ -486,8 +486,9 @@ class EngineConfig:
     enable_redteam: bool = True
     enable_arbitrator: bool = True
     enable_pitfall_memory: bool = True
+    authoring_kb_dir: str | None = None
     enable_anti_overhinting: bool = True
-    strict_mutant: bool = False
+    strict_mutant: bool = True
     max_review_revisions: int = 3
     max_author_reworks: int = 2
 
@@ -572,8 +573,9 @@ class EngineConfig:
             enable_redteam=_env_bool("STOICEVAL_REDTEAM_MUTANT", True),
             enable_arbitrator=_env_bool("STOICEVAL_TRIAL_ARBITRATOR", True),
             enable_pitfall_memory=_env_bool("STOICEVAL_PITFALL_MEMORY", True),
+            authoring_kb_dir=os.environ.get("STOICEVAL_AUTHORING_KB") or None,
             enable_anti_overhinting=_env_bool("STOICEVAL_ANTI_OVERHINTING", True),
-            strict_mutant=_env_bool("STOICEVAL_STRICT_MUTANT", False),
+            strict_mutant=_env_bool("STOICEVAL_STRICT_MUTANT", True),
             enable_multi_agent_review=_env_bool("STOICEVAL_MULTI_AGENT_REVIEW", False),
             review_depth=review_depth,
             review_finder_models=finder_models,

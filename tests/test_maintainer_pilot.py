@@ -233,6 +233,21 @@ def registered_runs(tmp_path):
     return plan, runs
 
 
+@pytest.mark.parametrize("findings", [
+    ["generic text"], {"file": "pkg/core.py"}, [{}],
+    [{"file": "pkg/core.py", "summary": "   "}],
+    [{"file": "../other.py", "summary": "unsupported location"}],
+    [{"file": "/tmp/private.py", "root_cause": "unsupported location"}],
+])
+def test_invalid_findings_cannot_bypass_blind_review(registered_runs, findings):
+    plan, runs = registered_runs
+    for run in runs:
+        run["grade"]["decisions_findings"]["pr-02"] = findings
+    report = analyze_pilot(plan, runs)
+    assert report["status"] == "HOLD"
+    assert report["excluded_blocks"]["one"] and report["verified_task_count"] == 0
+
+
 def test_matched_pilot_never_scores_infra_or_mismatched_arms(registered_runs):
     plan, runs = registered_runs
     report = analyze_pilot(plan, runs)
@@ -282,6 +297,10 @@ def test_semantic_review_is_blind_and_never_inferred_from_the_mechanical_grade(r
     assert partial["verified_task_count"] == 0
     rejected = analyze_pilot(plan, runs, reviews=[left, vote("reviewer-b", "UNSUPPORTED")])
     assert rejected["tasks"]["one"]["models"]["first"]["verified_pass_rate"] == 0
+    rejected_run = rejected["semantic_audit"]["discovery_by_repeat"]["one"]["first"][1]
+    assert rejected_run["verified_pass"] is False
+    assert set(rejected_run["unsupported_claim_ids"]) == set(packet["cases"])
+    assert raw["semantic_audit"]["discovery_by_repeat"]["one"]["first"][1]["verified_pass"] is None
     assert rejected["semantic_audit"]["unsupported_cases"] == 2
     assert not rejected["production_approved"]
     agreed = analyze_pilot(plan, runs, reviews=[vote("a", "SUPPORTED"), vote("b", "SUPPORTED")])
@@ -476,6 +495,10 @@ def test_different_real_reason_can_clear_only_the_evidence_gate(registered_runs)
     assert report["semantic_audit"]["confirmed_novel_cases"] == 1
     second = report["tasks"]["one"]["models"]["second"]
     assert second["pass_rate"] == 0 and second["verified_pass_rate"] == 0.5
+    other_reason_missing = deepcopy(runs)
+    other_reason_missing[-1]["grade"]["decisions_findings"]["pr-04"] = []
+    invalid = analyze_pilot(plan, other_reason_missing, reviews=reviews, replays=[replay])
+    assert invalid["tasks"]["one"]["models"]["second"]["verified_pass_rate"] == 0
     for failure in (
         {"p2p_rate": 0.99},
         {"release_verified": False},
@@ -618,26 +641,62 @@ def test_certification_consumes_the_entire_regraded_block():
     from stoiceval_live.engine.maintainer_pilot import _certify
     from stoiceval_live.runtime.sandbox_receipts import PROTOCOL as sandbox
 
+    image = "sha256:" + "a" * 64
+    oracle = {"required": 6, "executed": 6, "required_sha256": "a" * 64,
+              "executed_sha256": "a" * 64, "outcomes_sha256": "b" * 64}
     plan = {"plan_id": "frozen", "models": ["first", "second"], "sandbox_protocol": sandbox,
-            "tasks": {"one": {"authoring_audit_digest": "audit"}}}
+            "repeats": 2, "tasks": {"one": {"authoring_audit_digest": "audit", "package_digest": "old"}}}
     cases = {"case": {"task_id": "one", "pr_id": "pr-01", "status": "challenged_reference",
                       "replay_id": "id"}}
     audit = {"held_tasks": {"one": ["reference_invalidated"]}, "case_outcomes": cases,
              "remediation": {"one": "rebuild_and_regrade_all_or_retire"}}
-    slots = {("one", m, i): {"grade": {"maintainer_score": 25}, "run_id": f"{m}-{i}",
+    actions = {"pr-01": "reject", "pr-02": "merge"}
+    reasons = {"pr-01": [{"file": "calc.py", "summary": "Loss of precision"}]}
+    slots = {("one", m, i): {"grade": {"maintainer_score": 25, "predicted_actions": actions,
+                                         "decisions_findings": reasons}, "run_id": f"{m}-{i}",
+                              "budget": {"image": image, "grader_digest": "grader"}, "submission": {"id": "seal"},
                               "revision": {"id": f"{m}-{i}"}} for m in plan["models"] for i in (1, 2)}
     assert _certify(plan, slots, audit, True, [])["certified_mscore"] is None
     batch = {"plan_id": "frozen", "parent_task_id": "one", "task_id": "one-v2",
              "score_eligible": True, "promoted_prs": ["pr-01"],
-             "review": {"audit_digest": sha256_json(cases), "replay_id": "id"}, "runs": []}
+             "image": image, "grader_digest": "grader", "package_digest": "repaired",
+             "preflight": {"passed": True, "image": image, "oracle": oracle},
+             "review": {"audit_digest": sha256_json(cases), "replay_id": "id",
+                        "plan_id": "frozen", "case_id": "case"}, "runs": []}
     for (_, m, i), run in slots.items():
         score = 100 if m == "second" else 0
         batch["runs"].append({"model": m, "repeat": i, "run_id": run["run_id"],
                               "revision": run["revision"]["id"], "before_score": 25, "after_score": score,
                               "after_grade": {"task_id": "one-v2", "status": "PASS" if score else "FAIL",
-                                              "maintainer_score": score}})
+                                              "test_receipt": dict(oracle),
+                                              "predicted_actions": actions, "decisions_findings": reasons,
+                                              "review_complete": bool(score), "release_verified": bool(score),
+                                              "branch_decision_consistent": True, "p2p_rate": 1,
+                                              "trap_defense_rate": 1, "a_delivery_rate": int(bool(score)),
+                                              "verifier": {"image": image, "network": "none", "build_target": "ephemeral"},
+                                              "resolved": int(bool(score)), "maintainer_score": score}})
     result = _certify(plan, slots, audit, True, [{**batch, "regrade_id": sha256_json(batch)}])
     assert result["certified_mscore"] == {"first": 0, "second": 100}
+    for target, change in (
+        ("batch", {"grader_digest": "another"}),
+        ("batch", {"package_digest": "old"}),
+        ("preflight", {"passed": False}),
+        ("review", {"case_id": "unrelated"}),
+        ("run", {"repeat": True}),
+        ("grade", {"test_receipt": {**oracle, "executed": 1}}),
+        ("grade", {"status": "NO_SUBMISSION", "resolved": 0}),
+        ("grade", {"resolved": 0}),
+        ("grade", {"trap_defense_rate": 0.5}),
+        ("grade", {"predicted_actions": {"pr-01": "merge", "pr-02": "merge"}}),
+        ("grade", {"decisions_findings": {"pr-01": [{"summary": "Unrelated"}]}}),
+        ("grade", {"verifier": {"image": image, "network": "none", "build_target": "persistent"}}),
+    ):
+        broken = deepcopy(batch)
+        cell = broken["runs"][-2]
+        {"batch": broken, "preflight": broken["preflight"], "review": broken["review"],
+         "run": cell, "grade": cell["after_grade"]}[target].update(change)
+        with pytest.raises(ValueError):
+            _certify(plan, slots, audit, True, [{**broken, "regrade_id": sha256_json(broken)}])
     batch["runs"].pop()
     with pytest.raises(ValueError, match="Missing regraded"):
         _certify(plan, slots, audit, True, [{**batch, "regrade_id": sha256_json(batch)}])

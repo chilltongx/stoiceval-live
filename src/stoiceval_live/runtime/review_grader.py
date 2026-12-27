@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -18,6 +17,7 @@ from typing import Any
 import uuid
 import xml.etree.ElementTree as ET
 
+from stoiceval_live.runtime.review_poc import file_witness
 from stoiceval_live.utils import sha256_file, sha256_json
 
 VALID_DECISIONS: frozenset[str] = frozenset({"merge_ready", "request_changes", "reject"})
@@ -38,6 +38,16 @@ class ReviewVerdict:
     issues: list[ReviewIssue] = field(default_factory=list)
     poc_patch: str = ""
     poc_test_cmd: str = ""
+    poc_file: dict[str, str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.poc_file is None:
+            return
+        patch, cmd = file_witness(self.poc_file)
+        # Serialized reports carry both the original file and its canonical expansion.
+        if (self.poc_patch, self.poc_test_cmd) not in (("", ""), (patch, cmd)):
+            raise ValueError("poc_file cannot be combined with another patch or command")
+        self.poc_patch, self.poc_test_cmd = patch, cmd
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ReviewVerdict:
@@ -60,6 +70,7 @@ class ReviewVerdict:
             issues=issues,
             poc_patch=str(data.get("poc_patch") or ""),
             poc_test_cmd=str(data.get("poc_test_cmd") or ""),
+            poc_file=data.get("poc_file"),
         )
 
 
@@ -755,8 +766,13 @@ def _apply_patch_text(repo_dir: Path, patch_text: str) -> None:
     if not patch_text.strip():
         return
     proc = subprocess.run(
-        ["git", "apply", "--recount", "--whitespace=nowarn", "-"],
+        ["git", "apply", "--whitespace=nowarn", "-"],
         cwd=repo_dir,
+        # A snapshot nested under another checkout must not inherit its Git prefix.
+        env={
+            **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+            "GIT_CEILING_DIRECTORIES": str(repo_dir.resolve().parent),
+        },
         input=patch_text,
         capture_output=True,
         text=True,
@@ -766,18 +782,6 @@ def _apply_patch_text(repo_dir: Path, patch_text: str) -> None:
     if proc.returncode == 0:
         return
     git_err = proc.stderr.strip() or proc.stdout.strip()
-    if shutil.which("patch"):
-        fallback = subprocess.run(
-            ["patch", "-p1", "--forward", "--fuzz=2", "--no-backup-if-mismatch"],
-            cwd=repo_dir,
-            input=patch_text,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        if fallback.returncode == 0:
-            return
     raise RuntimeError(f"git apply failed: {git_err}")
 
 
@@ -945,6 +949,19 @@ def _pytest_evidence(report: Path, returncode: int) -> dict[str, Any]:
         "case_digest": sha256_json(ids),
         "failures": len(failures),
         "failure_digest": sha256_json(failed_ids),
+        "failed_cases": [list(node) for node in failed_ids],
+        "failed_assertions": [
+            {
+                "case": [case.get("classname", ""), case.get("name", "")],
+                "lines": [
+                    line.lstrip("> ").strip()
+                    for failure in case.findall("failure")
+                    for line in (failure.text or "").splitlines()
+                    if line.startswith(">") and "assert" in line
+                ],
+            }
+            for case in cases if case.find("failure") is not None
+        ],
     }
 
 

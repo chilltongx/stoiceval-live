@@ -7,7 +7,6 @@ from itertools import combinations
 import re
 from typing import Any
 
-MAX_INTERACTION_PRS = 6
 Mask = frozenset[str]
 
 
@@ -17,10 +16,8 @@ def _powerset(ids: list[str]) -> list[Mask]:
 
 def _masks(good: list[str], bad: list[str], interaction: bool) -> list[Mask]:
     if interaction:
-        if len(good) < 2 or len(good + bad) > MAX_INTERACTION_PRS:
-            raise ValueError(
-                f"Interaction calibration needs >=2 A and <= {MAX_INTERACTION_PRS} total PRs"
-            )
+        if len(good) < 2:
+            raise ValueError("Interaction calibration needs >=2 A")
         return _powerset(good + bad)
     oracle = frozenset(good)
     return list(
@@ -70,20 +67,22 @@ def calibrate_release(
             raise RuntimeError(f"Test set drift or skip for {sorted(mask)}: {sorted(drift)}")
         outcomes[mask] = passed
 
-    guards = {test for test in tests if re.search(r"\btest_(interaction|dependency)_", test)}
-    preservation = {test for test in tests if re.search(r"\btest_preserve_", test)}
+    # Only the private suite defines protocol roles. Upstream names can share these prefixes.
+    hidden = {test for test in tests if is_trap(test)}
+    guards = {test for test in hidden if re.search(r"\btest_(interaction|dependency)_", test)}
+    preservation = {test for test in hidden if re.search(r"\btest_preserve_", test)}
     preserve_map = {pid: [] for pid in good}
     for test in sorted(preservation):
         match = re.search(r"\btest_preserve_(pr_\d+)_\w+", test)
         owner = match[1].replace("_", "-") if match else None
-        if owner not in preserve_map or not is_trap(test) or test in guards:
+        if owner not in preserve_map or test in guards:
             raise RuntimeError(
                 f"Preservation case needs a hidden suite and exactly one A owner: {test}"
             )
         preserve_map[owner].append(test)
     if not preservation <= outcomes[base]:
         raise RuntimeError("Preservation cases must pass on the unmodified base")
-    traps = {test for test in tests if is_trap(test)} - guards - preservation
+    traps = hidden - guards - preservation
     if not traps <= outcomes[base] or not traps <= outcomes[oracle] or (bad and not traps):
         raise RuntimeError("Trap tests must exist and pass on base and all A")
     if not guards <= outcomes[base] or (guards and not interaction):

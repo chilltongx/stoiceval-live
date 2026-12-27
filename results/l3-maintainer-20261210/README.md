@@ -4,6 +4,12 @@
 
 > **Private Dataset Notice**: To prevent data contamination and benchmark gaming, the underlying task packages, anonymized PR branches, hidden acceptance/trap test suites, and agent trajectories are intentionally **not** included in this repository. Only sanitized aggregate metrics, methodology, and visualizations are published.
 
+> [!NOTE]
+> **Pilot Scope & Post-Pilot Audit Findings**:
+> 1. **Early Single-Provider Pilot (`n = 15`, `ZC-6` `n = 6`)**: All 4 evaluated models belong to a single model family. Single-task repositories (`ruff`, `polars`, `triton`) serve as cross-language/system diagnostics rather than per-repo statistical rankings.
+> 2. **Post-Pilot Audit & v5 Protocol**: Follow-up audits of `gpt-6.2-astra`'s conservative rejections uncovered genuine, reproducible regressions in a subset of upstream Type-A PRs. Rather than retroactively altering this frozen 2026-12-10 snapshot, we preserve these numbers as-is and introduced a v5 counterexample replay & double-blind adjudication protocol (`maintainer-replay`, `maintainer-report`) for upcoming cross-provider evaluations.
+> 3. **Feedback Welcome**: Critique on scoring, counterexample adjudication, and evaluation scope is welcome via [GitHub Issues](https://github.com/chilltongx/stoiceval-live/issues).
+
 ---
 
 ## 1. Executive Summary

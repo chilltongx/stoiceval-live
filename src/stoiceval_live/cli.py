@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 from stoiceval_live.adapters.llm import OpenAICompatibleProvider
@@ -27,7 +28,7 @@ from stoiceval_live.engine.memory_gate import (
     render_memory_gate_markdown,
     split_packages_temporally,
 )
-from stoiceval_live.engine.pipeline import LiveEvalPipeline
+from stoiceval_live.engine.pipeline import CalibrationFailure, LiveEvalPipeline
 from stoiceval_live.engine.review_compare import (
     compare_review_reports,
     render_comparison_markdown,
@@ -52,7 +53,7 @@ from stoiceval_live.engine.review_pipeline import (
 )
 from stoiceval_live.engine.review_release import RELEASE_SCHEMA, calibrate_witnesses, freeze_review, require_draft
 from stoiceval_live.memory.pitfall_memory import PitfallMemoryStore
-from stoiceval_live.package.packager import export_blind_release, export_harbor_task
+from stoiceval_live.package.packager import amend_checks, export_blind_release, export_harbor_task
 from stoiceval_live.runtime.behavior import BehaviorLibrary
 from stoiceval_live.runtime.review_grader import (
     ReviewVerdict,
@@ -85,7 +86,7 @@ from stoiceval_live.supervision.review_gates import (
     supervise_review_batch,
 )
 from stoiceval_live.supervision.review_probe import probe_latent_defects
-from stoiceval_live.utils import UTC, atomic_write_json, atomic_write_text, task_fingerprint
+from stoiceval_live.utils import UTC, atomic_write_json, atomic_write_text, copy_task_tree, task_fingerprint
 from stoiceval_live.watch.queue import connect_queue, queue_status, scan_repository
 
 
@@ -103,6 +104,16 @@ def _build_parser() -> argparse.ArgumentParser:
 
     status_p = sub.add_parser("status", help="Inspect queue counts, cursors, and task versions.")
     status_p.add_argument("--state", type=Path, default=Path(".stoiceval/state"))
+
+    audit = sub.add_parser("coding-audit", help="Replay trusted Coding controls without model calls")
+    audit.add_argument("--task-dir", type=Path, required=True, help="Existing private Coding package")
+    audit.add_argument("--out", type=Path, required=True, help="New directory outside the package")
+    audit.add_argument("--alternative", type=Path, action="append", default=[], help="Expected correct patch against base (repeatable)")
+    audit.add_argument("--mutant", type=Path, action="append", default=[], help="Known wrong patch against base (repeatable)")
+    audit.add_argument("--extra-checks", type=Path, help="Append a trusted pytest module to a private copy")
+    backend = audit.add_mutually_exclusive_group()
+    backend.add_argument("--python", type=Path, help="Local test Python path, for trusted tasks only")
+    backend.add_argument("--image", help="Run in a network-disabled Docker image")
 
     cov_p = sub.add_parser(
         "index-coverage",
@@ -310,7 +321,18 @@ def _build_parser() -> argparse.ArgumentParser:
     library = sub.add_parser("behavior-index", help="Validate and unify Feature, Defect and Fix evidence")
     library.add_argument("--input", type=Path, action="append", required=True)
     library.add_argument("--out", type=Path, required=True)
-    pilot = sub.add_parser("maintainer-plan", help="Pre-register up to 30 verified L3 tasks, offline")
+    miner = sub.add_parser("repository-memory-mine", help="Mine offline historical decision candidates")
+    miner.add_argument("--checkout", type=Path, required=True)
+    miner.add_argument("--task-dir", type=Path, action="append", required=True)
+    miner.add_argument("--discussions", type=Path, help="Optional archived GitHub issue comments")
+    miner.add_argument("--out", type=Path, required=True)
+    onboard = sub.add_parser("repository-memory-freeze", help="Verify historical Git quotations for one cohort")
+    onboard.add_argument("--checkout", type=Path, required=True)
+    onboard.add_argument("--evidence", type=Path, required=True)
+    onboard.add_argument("--task-dir", type=Path, action="append", required=True)
+    onboard.add_argument("--out", type=Path, required=True)
+
+    pilot = sub.add_parser("maintainer-plan", help="Pre-register up to 30 verified maintainer tasks, offline")
     pilot.add_argument("--task-dir", type=Path, action="append", required=True)
     pilot.add_argument("--model", action="append", required=True)
     pilot.add_argument("--since", required=True, help="Exclusive UTC time cutoff")
@@ -320,10 +342,10 @@ def _build_parser() -> argparse.ArgumentParser:
     layout = sub.add_parser("maintainer-layout-audit", help="Check fixed PR position rules on archived packages, offline")
     layout.add_argument("--task-dir", type=Path, action="append", required=True)
     layout.add_argument("--out", type=Path, required=True)
-    records = sub.add_parser("sandbox-audit", help="Verify saved L3 submissions and grade histories offline")
+    records = sub.add_parser("sandbox-audit", help="Verify saved maintainer submissions and grade histories offline")
     records.add_argument("--run-meta", type=Path, nargs="+", action="extend", required=True)
     records.add_argument("--out", type=Path, required=True)
-    audit = sub.add_parser("maintainer-report", help="Audit matched L3 pilot run_meta files")
+    audit = sub.add_parser("maintainer-report", help="Audit matched maintainer pilot run_meta files")
     audit.add_argument("--plan", type=Path, required=True)
     audit.add_argument("--run-meta", type=Path, action="append", required=True)
     audit.add_argument("--regrade", type=Path, action="append", default=[], help="Complete sealed corrected task receipt")
@@ -331,6 +353,20 @@ def _build_parser() -> argparse.ArgumentParser:
     audit.add_argument("--review", type=Path, action="append", default=[], help="Independent review receipt")
     audit.add_argument("--replay", type=Path, action="append", default=[], help="Curator regression replay receipt")
     audit.add_argument("--out", type=Path, required=True)
+    draft = sub.add_parser("maintainer-draft", help="Extract private acceptance templates from a built task")
+    draft.add_argument("--image", required=True, help="Immutable local Docker image ID")
+    standards = sub.add_parser("maintainer-standards", help="Bind causal checks to a private task")
+    standards.add_argument("--acceptance", type=Path, action="append", required=True)
+    scoring = sub.add_parser("maintainer-score", help="Compare a trusted grade with reviewed claims")
+    scoring.add_argument("--grade", type=Path, required=True)
+    scoring.add_argument("--standards", type=Path, required=True)
+    scoring.add_argument("--ballots", type=Path)
+    for command in (draft, standards, scoring):
+        command.add_argument("--task-dir", type=Path, required=True)
+        command.add_argument("--out", type=Path, required=True)
+    causal = sub.add_parser("maintainer-calibrate", help="Freeze a private causal defect check in Docker")
+    for arg in ("task-dir", "spec", "curator-probe", "out"):
+        causal.add_argument("--" + arg, type=Path, required=True)
     replay = sub.add_parser("maintainer-replay", help="Replay a curator test against a frozen rejection")
     mode = replay.add_mutually_exclusive_group(required=True)
     mode.add_argument("--plan", type=Path)
@@ -356,6 +392,13 @@ def _build_parser() -> argparse.ArgumentParser:
         freeze.add_argument("--" + arg, type=Path, required=True)
     freeze.add_argument("--evidence", type=Path)
     freeze.add_argument("--since", required=True, help="Exclusive live cutoff, ISO timestamp with zone")
+
+    v6 = sub.add_parser("review-v6", help="Offline per-finding review and paired v5 diagnostics")
+    v6.add_argument("--packages", type=Path, required=True)
+    v6.add_argument("--report", type=Path, action="append", required=True)
+    v6.add_argument("--targets", type=Path, help="Curated defect map for legacy snapshots")
+    v6.add_argument("--ballots", type=Path, help="Evaluator-only judgments keyed by case ID")
+    v6.add_argument("--out", type=Path, required=True, help="New output directory")
 
     rgrade_p = sub.add_parser("review-grade", help="Grade a structured PR review verdict JSON.")
     rgrade_p.add_argument("--package", type=Path, required=True, help="Packaged task directory")
@@ -407,6 +450,7 @@ def _build_parser() -> argparse.ArgumentParser:
     reval_p.add_argument("--workers", type=int, default=1)
     reval_p.add_argument("--resume", action="store_true", help="Resume from existing --out file")
     reval_p.add_argument("--approved-from", type=Path, default=None, help="Supervision JSON filter")
+    reval_p.add_argument("--repository-memory", type=Path, help="Frozen exploratory onboarding snapshot")
     reval_p.add_argument("--memory-dir", type=Path, default=None, help="Optional PitfallMemoryStore dir")
     reval_p.add_argument("--trace-dir", type=Path, default=None, help="Optional protocol JSONL/Mermaid dir")
     reval_p.add_argument(
@@ -604,6 +648,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rcmp_p.add_argument("--voter-count", type=int, default=2)
     rcmp_p.add_argument("--profiles", type=Path, default=None)
     rcmp_p.add_argument("--approved-from", type=Path, default=None)
+    rcmp_p.add_argument("--repository-memory", type=Path, help="Frozen exploratory onboarding snapshot")
     rcmp_p.add_argument("--memory-dir", type=Path, default=None)
     rcmp_p.add_argument("--task-id", action="append", default=[])
     rcmp_p.add_argument("--no-poc", action="store_true")
@@ -834,6 +879,45 @@ def _build_parser() -> argparse.ArgumentParser:
     dexp_p.add_argument("--store", type=Path, default=Path(".stoiceval/upstream-discoveries"))
     dexp_p.add_argument("--rebuild", action="store_true")
 
+    akb_p = sub.add_parser(
+        "authoring-kb-dream",
+        help="Mine authoring badcases via TraceDance anchors and run Anthropic Dream 3-tier consolidation.",
+    )
+    akb_p.add_argument("--input", type=Path, action="append", default=[], help="Receipt file or directory (repeatable)")
+    akb_p.add_argument("--kb-dir", type=Path, default=Path(".stoiceval/authoring-dream-kb"))
+    akb_p.add_argument("--no-promote", action="store_true", help="Stage Dream snapshot without promoting to active")
+    akb_p.add_argument("--promote-version", default=None, help="Promote an existing staged version ID to active")
+    akb_p.add_argument("--rollback-version", default=None, help="Roll back active KB to a prior staged version ID")
+    akb_p.add_argument("--retrieve", action="store_true", help="Preview 3-tier leakage-guarded retrieval without modifying KB")
+    akb_p.add_argument("--repo", default="tobymao/sqlglot")
+    akb_p.add_argument("--runner", default="")
+    akb_p.add_argument("--mode", default="probe_type_a")
+    akb_p.add_argument("--task-id", default="")
+    akb_p.add_argument("--pr-number", default=None)
+    akb_p.add_argument("--path", action="append", default=[])
+    akb_p.add_argument("--query", default="")
+    akb_p.add_argument("--cutoff-ts", default=None)
+    akb_p.add_argument("--max-chars", type=int, default=2200)
+    akb_p.add_argument("--out-json", type=Path, default=None)
+
+    aab_p = sub.add_parser(
+        "authoring-ab",
+        help="Pre-register or evaluate paired/split A/B experiments for the 3-tier Authoring Dream KB.",
+    )
+    aab_p.add_argument("--kb-dir", type=Path, default=Path(".stoiceval/authoring-dream-kb"))
+    aab_p.add_argument("--design", choices=("paired", "split"), default="paired")
+    aab_p.add_argument("--seed", type=int, default=20261227)
+    aab_p.add_argument("--cutoff-ts", default=None)
+    aab_p.add_argument("--task-dir", type=Path, action="append", default=[], help="Assembled L3 task_dir (repeatable)")
+    aab_p.add_argument("--candidates-jsonl", type=Path, action="append", default=[], help="Mined 21d candidate JSONL (repeatable)")
+    aab_p.add_argument("--mode", action="append", default=[], help="Synthesis modes (default: a_feature, b_trap, probe_type_a)")
+    aab_p.add_argument("--plan-only", action="store_true", help="Emit pre-registered ab_plan.json offline without model calls")
+    aab_p.add_argument("--control-report", type=Path, action="append", default=[], help="Control trial JSON report(s)")
+    aab_p.add_argument("--treatment-report", type=Path, action="append", default=[], help="With-Authoring-KB trial JSON report(s)")
+    aab_p.add_argument("--skeptic-report", type=Path, default=None, help="Optional blind skeptic/review-v6 false-defect verdicts JSON")
+    aab_p.add_argument("--record-feedback", action="store_true", help="Feed trial outcomes back into Dream KB utility counters")
+    aab_p.add_argument("--out-dir", type=Path, required=True)
+
     return parser
 
 
@@ -893,8 +977,102 @@ def _build_pipeline(args: argparse.Namespace) -> LiveEvalPipeline:
     )
 
 
+def _coding_audit(args: argparse.Namespace) -> int:
+    task, out = args.task_dir.resolve(), args.out.resolve()
+    if out.is_relative_to(task):
+        raise ValueError("Keep audit outputs outside the task package")
+    out.mkdir(parents=True, exist_ok=False)
+    verifier = (
+        DockerPytestVerifier(image_by_repo={}, default_image=args.image)
+        if args.image
+        else LocalPytestVerifier(
+            default_python=str(args.python.absolute()) if args.python else None
+        )
+    )
+    pipeline = LiveEvalPipeline(
+        config=EngineConfig(enable_redteam=False), llm=OpenAICompatibleProvider(), verifier=verifier
+    )
+    inputs = {"task_id": task.name, "source_digest": task_fingerprint(task), "patches": {}}
+    with tempfile.TemporaryDirectory() as scratch:
+        package = copy_task_tree(task, Path(scratch) / "source" / task.name)
+        if args.extra_checks:
+            meta = json.loads((package / "source.json").read_text(encoding="utf-8"))
+            if meta.get("runner", "pytest") != "pytest":
+                raise ValueError("--extra-checks requires a pytest package")
+            extra = Path(scratch) / "checks" / task.name / "checks.py"
+            extra.parent.mkdir(parents=True)
+            extra.write_bytes(args.extra_checks.read_bytes())
+            package = amend_checks(package, extra.parent.parent, Path(scratch) / "versions")
+            inputs["extra_checks"] = str(args.extra_checks.resolve())
+        for kind, paths in (("alternative", args.alternative), ("mutant", args.mutant)):
+            for index, path in enumerate(paths, 1):
+                name = f"{kind}-audit-{index}.patch"
+                with (package / name).open("xb") as stream:
+                    stream.write(path.read_bytes())
+                inputs["patches"][name] = str(path.resolve())
+        inputs["audited_digest"] = task_fingerprint(package)
+        atomic_write_json(out / "inputs.json", inputs)
+        try:
+            evidence = pipeline.calibrate_task(package, out, audit_controls=True)
+        except (CalibrationFailure, RuntimeError) as exc:
+            path = out / "failed-calibration.json"
+            if not path.exists():
+                raise
+            evidence = json.loads(path.read_text(encoding="utf-8"))
+            status = "HOLD" if isinstance(exc, CalibrationFailure) else "INFRA_ERROR"
+        else:
+            status = "PASS"
+    controls = evidence.get("control_summary") or {}
+    coverage = (
+        "BOTH"
+        if controls.get("alternatives_measured") and controls.get("mutants_measured")
+        else "PARTIAL"
+        if controls.get("alternatives_measured") or controls.get("mutants_measured")
+        else "NONE"
+    )
+    result = {
+        "status": status,
+        "out": str(out),
+        "controls": controls,
+        "coverage": coverage,
+        "diagnostic_only": bool(evidence.get("diagnostic_only")),
+        "stages": {
+            stage: evidence[stage]["summary"]
+            for stage in ("baseline", "baseline_p2p", "gold")
+            if stage in evidence
+        },
+    }
+    atomic_write_json(out / "summary.json", result)
+    print(json.dumps(result, ensure_ascii=False))
+    return {"PASS": 0, "HOLD": 1, "INFRA_ERROR": 2}[status]
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.command == "coding-audit":
+        return _coding_audit(args)
+    if args.command == "repository-memory-mine":
+        from stoiceval_live.memory.decisions import mine
+
+        report = mine(args.checkout, args.task_dir, args.discussions)
+        args.out.mkdir(parents=True, exist_ok=False)
+        for name, data in (("report", report), ("candidates", report["candidates"])):
+            (args.out / f"{name}.json").write_text(
+                json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+        print(json.dumps(report["counts"]))
+        return 0
+    if args.command == "repository-memory-freeze":
+        from stoiceval_live.memory.repository import freeze
+
+        data = freeze(args.checkout, args.evidence, args.task_dir)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        with args.out.open("x", encoding="utf-8") as stream:
+            json.dump(data, stream, indent=2, ensure_ascii=False)
+        print(data["digest"])
+        return 0
+    if args.command == "review-compare" and args.repository_memory and not args.run_both:
+        raise SystemExit("--repository-memory requires --run-both")
     if args.command == "scan":
         db = connect_queue(args.state)
         now = datetime.now(UTC).replace(microsecond=0)
@@ -1192,6 +1370,26 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(audit))
         return int(bool(audit["alerts"]))
 
+    if args.command in {"maintainer-draft", "maintainer-standards", "maintainer-score"}:
+        from stoiceval_live.engine.causal_review import process
+
+        process(args)
+        return 0
+
+    if args.command == "maintainer-calibrate":
+        from stoiceval_live.runtime.causal import freeze
+        from stoiceval_live.runtime.causal_runner import run
+
+        spec = json.loads(args.spec.read_text(encoding="utf-8"))
+        probe = args.curator_probe.read_text(encoding="utf-8")
+        args.out.mkdir(parents=True, exist_ok=False, mode=0o700)
+        receipt = run(args.task_dir.resolve(), spec, probe)
+        atomic_write_json(args.out / "receipt.json", receipt)
+        package = freeze(spec, receipt, probe)
+        atomic_write_json(args.out / "acceptance.json", package)
+        print(package["digest"])
+        return 0
+
     if args.command == "maintainer-replay":
         from stoiceval_live.engine.maintainer_replay import replay_regression
 
@@ -1259,6 +1457,10 @@ def main(argv: list[str] | None = None) -> int:
             "plan_id": data["plan_id"], "tasks": len(data["tasks"]), "out": str(args.out),
             "status": data.get("status", "PLANNED" if data["tasks"] else "HOLD"),
             "verified_tasks": data.get("verified_task_count", 0),
+            **({key: data[key] for key in (
+                "certification_status", "certified_mscore_scope", "certified_mscore",
+                "semantic_status", "verified_pass_rate",
+            )} if args.command == "maintainer-report" else {}),
         }))
         return int(not data["tasks"] or data.get("status") == "HOLD")
 
@@ -1294,6 +1496,13 @@ def main(argv: list[str] | None = None) -> int:
             manifest = json.loads((args.packages / "manifest.json").read_text(encoding="utf-8"))
             if manifest.get("schema") != RELEASE_SCHEMA or not manifest.get("tasks") or not manifest.get("since"):
                 raise SystemExit("Run review-freeze first, or use --exploratory for an unfrozen pilot")
+
+    if args.command == "review-v6":
+        from stoiceval_live.engine.review_v6 import compare_archives
+
+        summary = compare_archives(args.packages, args.report, args.out, args.targets, args.ballots)
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
 
     if args.command == "review-grade":
         gt = json.loads((args.package / "ground_truth.json").read_text(encoding="utf-8"))
@@ -1350,6 +1559,7 @@ def main(argv: list[str] | None = None) -> int:
                 resume=args.resume,
                 approved_from=args.approved_from,
                 agent_memory=agent_mem,
+                repository_memory=args.repository_memory,
                 lang=args.lang,
                 scoring_version=args.scoring_version,
                 require_pairs=args.require_pairs,
@@ -1361,6 +1571,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             out_summary: dict[str, object] = {
                 "mode": report["mode"],
+                "official": report.get("official"),
+                "memory_policy": report.get("memory_policy"),
+                "memory_digest": report.get("memory_digest"),
                 "scoring_version": report.get("scoring_version"),
                 "summary": report["summary"],
                 "by_risk_tier": report["by_risk_tier"],
@@ -1382,11 +1595,15 @@ def main(argv: list[str] | None = None) -> int:
             resume=args.resume,
             approved_from=args.approved_from,
             agent_memory=agent_mem,
+            repository_memory=args.repository_memory,
             scoring_version=args.scoring_version,
             require_pairs=args.require_pairs,
             out_path=args.out,
         )
         codex_out: dict[str, object] = {
+            "official": report.get("official"),
+            "memory_policy": report.get("memory_policy"),
+            "memory_digest": report.get("memory_digest"),
             "scoring_version": report.get("scoring_version"),
             "summary": report["summary"],
         }
@@ -1596,6 +1813,7 @@ def main(argv: list[str] | None = None) -> int:
                 approved_from=args.approved_from,
                 arbitration_path=args.arbitration,
                 agent_memory=agent_mem,
+                repository_memory=args.repository_memory,
                 verify_poc=not args.no_poc,
                 workers=args.workers,
                 token_efficient=args.token_efficient,
@@ -2125,6 +2343,109 @@ def main(argv: list[str] | None = None) -> int:
 
         res = backfill_experience_ledger(args.store) if args.rebuild else rebuild_experience_summary(args.store)
         print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "authoring-kb-dream":
+        from stoiceval_live.memory.authoring_dream import AuthoringDreamKB, render_authoring_kb_guidance
+        from stoiceval_live.memory.authoring_tracedance import mine_authoring_badcases
+
+        kb = AuthoringDreamKB(args.kb_dir)
+        if args.promote_version:
+            res = kb.promote_staged(args.promote_version)
+        elif args.rollback_version:
+            res = kb.rollback_to(args.rollback_version)
+        elif args.retrieve:
+            snap_hash, rules = kb.retrieve_for_authoring(
+                repo=args.repo,
+                runner=args.runner,
+                mode=args.mode,
+                task_id=args.task_id,
+                pr_number=args.pr_number,
+                paths=args.path,
+                query_text=args.query,
+                as_of_ts=args.cutoff_ts,
+                max_chars=args.max_chars,
+            )
+            res = {
+                "snapshot_hash": snap_hash,
+                "rule_count": len(rules),
+                "rules": rules,
+                "prompt_block": render_authoring_kb_guidance(rules, snap_hash),
+            }
+        else:
+            if not args.input:
+                raise SystemExit("--input is required when running a Dream mining/consolidation cycle")
+            mined = mine_authoring_badcases(args.input)
+            dream_res = kb.run_dream_cycle(mined["badcases"], auto_promote=not args.no_promote)
+            res = {
+                "tracedance_mining": {k: v for k, v in mined.items() if k != "badcases"},
+                "dream_consolidation": dream_res,
+            }
+        if args.out_json:
+            atomic_write_json(args.out_json, res)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "authoring-ab":
+        from stoiceval_live.engine.authoring_ab import (
+            build_authoring_ab_plan,
+            discover_candidates_for_ab,
+            evaluate_authoring_ab,
+            render_authoring_ab_markdown,
+        )
+
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        if args.control_report or args.treatment_report:
+            def _flatten_trials(paths: list[Path]) -> list[dict[str, Any]]:
+                rows: list[dict[str, Any]] = []
+                for p in paths:
+                    payload = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(payload, list):
+                        rows.extend(x for x in payload if isinstance(x, dict))
+                    elif isinstance(payload, dict) and isinstance(payload.get("results"), list):
+                        tid = payload.get("task_id")
+                        repo = (payload.get("route") or {}).get("repo") or payload.get("repo")
+                        mode = payload.get("mode")
+                        for item in payload["results"]:
+                            if isinstance(item, dict):
+                                rows.append({"task_id": tid, "repo": repo, "mode": mode, **item})
+                    elif isinstance(payload, dict):
+                        rows.append(payload)
+                return rows
+
+            skeptic = (
+                json.loads(args.skeptic_report.read_text(encoding="utf-8"))
+                if args.skeptic_report and args.skeptic_report.is_file()
+                else None
+            )
+            rep = evaluate_authoring_ab(
+                control_trials=_flatten_trials(args.control_report),
+                treatment_trials=_flatten_trials(args.treatment_report),
+                design=args.design,
+                skeptic_verdicts=skeptic if isinstance(skeptic, list) else None,
+                kb_dir=args.kb_dir,
+                record_kb_feedback=args.record_feedback,
+            )
+            atomic_write_json(args.out_dir / "ab_summary.json", rep)
+            atomic_write_text(args.out_dir / "ab_report.md", render_authoring_ab_markdown(rep))
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+            return 0
+
+        modes = tuple(args.mode) if args.mode else ("a_feature", "b_trap", "probe_type_a")
+        units = discover_candidates_for_ab(
+            task_dirs=args.task_dir,
+            candidate_jsonls=args.candidates_jsonl,
+            modes=modes,
+        )
+        plan = build_authoring_ab_plan(
+            units,
+            kb_dir=args.kb_dir,
+            design=args.design,
+            seed=args.seed,
+            cutoff_ts=args.cutoff_ts,
+        )
+        atomic_write_json(args.out_dir / "ab_plan.json", plan)
+        print(json.dumps(plan, indent=2, ensure_ascii=False))
         return 0
 
     return 1
